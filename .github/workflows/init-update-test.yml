@@ -39,6 +39,3 @@ jobs:
             --depth 1 \
             --skip-launchpad \
             --check-out
-        env:
-          # Override check-out branch via env doesn't apply here; the
-          # test verifies the flag is accepted without error.

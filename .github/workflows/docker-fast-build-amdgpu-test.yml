@@ -101,6 +101,8 @@ jobs:
         run: ktool stage-amdgpu ${AMDGPU_REF} /tmp/amdgpu-staged
 
       - name: Build Docker image via buildx bake
+        env:
+          KERNEL_VER: ${{ steps.kver.outputs.kver }}
         run: |
           # Do not bake kernel headers into the image — the pinned version may
           # not be in the Ubuntu apt repos used inside the Docker build. Headers

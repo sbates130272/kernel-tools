@@ -210,6 +210,29 @@ def run_cmd(args: argparse.Namespace) -> int:
              f"--with-linux={hdr_dir}"],
             cwd=build_out / "amd" / "dkms")
 
+        # configure writes config/config.h relative to amd/dkms/ but the
+        # kernel Kbuild uses M=build_out so $(src)=build_out and
+        # -I$(src)/config looks in build_out/config/. Bridge with a symlink.
+        config_link = build_out / "config"
+        if not config_link.exists() and (build_out / "amd" / "dkms" / "config").exists():
+            config_link.symlink_to("amd/dkms/config")
+
+    # Linux 6.4 changed kvrealloc from 3 to 4 args; patch any out-of-tree
+    # callers that still use the old API.
+    kver_m = re.match(r'(\d+)\.(\d+)', kernel_ver)
+    if kver_m and (int(kver_m.group(1)), int(kver_m.group(2))) >= (6, 4):
+        drm_exec = build_out / "drm_exec.c"
+        if drm_exec.exists():
+            content = drm_exec.read_text()
+            patched, n = re.subn(
+                r'\bkvrealloc\(([^,]+),\s*([^,]+),\s*(GFP_[A-Z_]+)\)',
+                lambda m: f'kvrealloc({m.group(1)}, ksize({m.group(1)}), {m.group(2)}, {m.group(3)})',
+                content,
+            )
+            if n:
+                drm_exec.write_text(patched)
+                print(f"Applied kvrealloc compat to drm_exec.c ({n} site(s))")
+
     # Some amdgpu versions reference include/rename_symbol.h via a -include
     # compiler flag in their Kbuild but don't ship the file.  Create a stub so
     # the compiler flag doesn't cause a fatal error.
