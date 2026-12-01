@@ -21,14 +21,22 @@ All notable changes to this project will be documented in this file.
   which the old workflow had stopped doing. A release is published only after
   it passes.
 
+- **`ktool dmabuf-test`** — rewritten for qemu-tool 3. It no longer boots a
+  VM or builds a kernel; it works on a guest that is already up (from
+  `qemu-tool-action` or `qemu-tool quick-start up`), installs the packages of
+  a `golden-kernel` tar file, restarts the fleet on that kernel, loads amdgpu
+  and runs the raw NVMe and XFS P2P tests. The `golden-kernel` workflow's
+  `vm-test` job now runs this command. The old options (`--vm-name`,
+  `--ssh-port`, `--kernel-branch`, `--skip-kernel-build`, `--skip-dkms`,
+  `--skip-amdgpu-probe`, `--clean`, `--clean-full`) are gone, and ktool
+  depends on `qemu-tool>=3,<4`.
+
 ### Fixed
 
 - **`ktool build-ernic-bundle`** — the rdma-core base commit comes from
   `rdma_core_pin` in `ernic-pins.yml`, or from the rocm-ernic patches README,
   whose heading the parser used to miss. It no longer falls back to `HEAD`,
   where the series stopped applying.
-- **`ktool dmabuf-test`** — depend on `qemu-tool<2`; 2.0.0 removed the
-  `vfio-user-rocjitsu-vm` compose stack the test drives.
 
 ## [0.1.0] - 2026-10-22
 
