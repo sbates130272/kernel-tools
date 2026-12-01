@@ -5,12 +5,14 @@ name: golden-kernel
 # kernel.ubuntu.com mainline build of that tag. See
 # scripts/build-golden-kernel.sh.
 #
-# A push that touches the series or the script builds and uploads a
-# workflow artifact, to show the series still builds. Only a manual run
-# with publish=true makes a release, golden-kernel-<release>-<rev>, whose
-# tar file and sha256 qemu-minimal pins in ansible/playbooks/
-# vm-rocm-golden.yml (golden_kernel_url, golden_kernel_sha256). A release
-# is never replaced: a new build is a new rev.
+# A push that touches the series, the script or the P2P test builds the
+# kernel, boots it in a guest with an emulated GPU and NVMe
+# (qemu-tool-action) and runs userspace/amdgpu-dmabuf-io against the raw
+# device and an XFS file. Only a manual run with publish=true then makes a
+# release, golden-kernel-<release>-<rev>, whose tar file and sha256
+# qemu-minimal pins in ansible/playbooks/vm-rocm-golden.yml
+# (golden_kernel_url, golden_kernel_sha256). A release is never replaced: a
+# new build is a new rev.
 
 on:
   workflow_dispatch:
@@ -27,6 +29,7 @@ on:
     paths:
       - 'patches/dmabuf-72x-backport/**'
       - 'scripts/build-golden-kernel.sh'
+      - 'userspace/amdgpu-dmabuf-io/**'
       - '.github/workflows/golden-kernel.yml'
 
 concurrency:
@@ -51,10 +54,21 @@ jobs:
       - name: Check out kernel-tools
         uses: actions/checkout@v4.3.1
 
+      # The build is hours cold. A run that changes neither the series nor
+      # the script (a change to the P2P test, say) takes the packages an
+      # earlier run of the same rev built.
+      - name: Restore a build of the same inputs
+        id: built
+        uses: actions/cache@v6
+        with:
+          path: out
+          key: golden-kernel-out-${{ env.REV }}-${{ env.BUILD_IMAGE }}-${{ hashFiles('patches/dmabuf-72x-backport/*.patch', 'scripts/build-golden-kernel.sh') }}
+
       # The mainline config builds some 6700 modules with debug info (BTF
       # needs it), which does not fit beside the runner's preinstalled
       # toolchains.
       - name: Free disk space
+        if: steps.built.outputs.cache-hit != 'true'
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
             /opt/hostedtoolcache /usr/local/share/boost /usr/local/.ghcup \
@@ -63,6 +77,7 @@ jobs:
           df -h /
 
       - name: Restore the compiler cache
+        if: steps.built.outputs.cache-hit != 'true'
         uses: actions/cache@v6
         with:
           path: ${{ github.workspace }}/.ccache
@@ -70,6 +85,7 @@ jobs:
           restore-keys: golden-kernel-ccache-
 
       - name: Build
+        if: steps.built.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$PWD/.ccache" "$PWD/work" "$PWD/out"
           docker run --rm \
@@ -91,6 +107,9 @@ jobs:
               rm -rf /src/work
             '
           sudo chown -R "$(id -u):$(id -g)" out .ccache
+
+      - name: Summarise the build
+        run: |
           ls -l out
           {
             echo '### golden kernel'
@@ -115,11 +134,157 @@ jobs:
             out/config-*
           retention-days: 14
 
+  # The kernel that was just built, in a guest: an emulated gfx1250 GPU
+  # (rocjitsu) and an NVMe namespace. The guest image has a stock kernel, so
+  # the packages are installed and the fleet is restarted on them first.
+  vm-test:
+    name: P2P tests in a VM
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out kernel-tools
+        uses: actions/checkout@v4.3.1
+
+      - name: Download the build
+        uses: actions/download-artifact@v8
+        with:
+          name: golden-kernel
+          path: out
+
+      - name: Unpack the kernel packages
+        run: |
+          mkdir kernel
+          tar -C kernel -xf out/golden-kernel-*.tar
+          ls -l kernel
+
+      - name: Boot the guest and install the kernel in it
+        id: fleet
+        uses: sbates130272/qemu-tool-action@v2.2.0
+        with:
+          qemu-tool-version: 3.0.0
+          vm-count: 1
+          gpu: required
+          diagnostics: true
+          copy: |
+            kernel:kernel
+            userspace/amdgpu-dmabuf-io:amdgpu-dmabuf-io
+          run: |
+            kver=$(dpkg-deb -f linux-image-*.deb Package)
+            kver=${kver#linux-image-}
+            echo "installing $kver over $(uname -r)"
+            # Headers first: the image's postinst builds the DKMS modules.
+            sudo dpkg -i linux-headers-*.deb
+            sudo dpkg -i linux-image-*.deb
+            sudo dkms autoinstall -k "$kver"
+            sudo dkms status
+            sudo modinfo -k "$kver" -F filename amdgpu
+            root_uuid=$(awk '$2=="/" {sub("UUID=","",$1); print $1}' /etc/fstab | head -1)
+            echo "GRUB_DEFAULT=\"gnulinux-advanced-${root_uuid}>gnulinux-${kver}-advanced-${root_uuid}\"" |
+              sudo tee /etc/default/grub.d/99-pinned-kernel.cfg
+            sudo grub-editenv /boot/grub/grubenv unset next_entry
+            sudo update-grub
+            echo "$kver" > ~/kernel-under-test
+
+      # Down and up, not a reboot in the guest: the device emulators have to
+      # start again with it. The guest's disk is kept.
+      - name: Restart the fleet on the new kernel
+        run: |
+          ssh() { command ssh -F "$QEMU_TOOL_SSH_CONFIG" -o ConnectTimeout=10 "$@"; }
+          kver=$(ssh vm1 cat kernel-under-test)
+          ssh vm1 sudo systemctl poweroff || true
+          qemu-tool compose down
+          qemu-tool compose up --detach
+          for _ in $(seq 90); do
+            got=$(ssh vm1 uname -r 2>/dev/null || true)
+            [ "$got" = "$kver" ] && break
+            sleep 10
+          done
+          [ "$got" = "$kver" ] || {
+            echo "::error::the guest runs '$got', not $kver"
+            qemu-tool compose ps --all || true
+            exit 1
+          }
+          echo "guest is on $got"
+          ssh vm1 "sudo grep -w bdev_init_dma_buf_io_ctx /proc/kallsyms"
+
+      # As qemu-minimal does it: a retry is amdgpu-probe again, never rmmod.
+      - name: Load amdgpu in the guest
+        run: |
+          ssh() { command ssh -F "$QEMU_TOOL_SSH_CONFIG" "$@"; }
+          for attempt in 1 2 3; do
+            ssh vm1 "sudo timeout 120 /usr/local/bin/amdgpu-probe" || true
+            gpus=$(ssh vm1 "cat /sys/class/kfd/kfd/topology/nodes/*/gpu_id 2>/dev/null | grep -vc '^0$'" || true)
+            if [ "${gpus:-0}" -ge 1 ]; then
+              echo "KFD GPU nodes: $gpus"
+              exit 0
+            fi
+            echo "no KFD GPU node after attempt $attempt: $(ssh vm1 /usr/local/bin/amdgpu-probe --status || echo unknown)"
+          done
+          echo "::error::no KFD GPU node after 3 amdgpu-probe attempts"
+          exit 1
+
+      - name: Run the P2P tests
+        timeout-minutes: 20
+        run: |
+          ssh -F "$QEMU_TOOL_SSH_CONFIG" vm1 bash -s <<'EOF'
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq liburing-dev libdrm-dev xfsprogs
+          cd ~/amdgpu-dmabuf-io
+          make
+          lsblk
+          dev=$(lsblk -dn -o NAME,TYPE | awk '$2=="disk" && $1 ~ /^nvme/ {print "/dev/" $1; exit}')
+          [ -n "$dev" ] || { echo "no NVMe namespace in the guest"; exit 1; }
+          if lsblk -n -o MOUNTPOINT "$dev" | grep -q .; then
+            echo "$dev is in use, not a scratch device"; exit 1
+          fi
+
+          echo "=== raw NVMe: $dev ==="
+          sudo ./test_p2p_io "$dev" 2>&1 | tee p2p-raw.log
+          grep -q 'Success' p2p-raw.log
+
+          echo "=== XFS file ==="
+          sudo modprobe xfs
+          sudo mkfs.xfs -q -f "$dev"
+          sudo mkdir -p /mnt/nvme
+          sudo mount "$dev" /mnt/nvme
+          sudo dd if=/dev/zero of=/mnt/nvme/test.bin bs=4M count=1 status=none
+          sudo ./test_p2p_io /mnt/nvme/test.bin 2>&1 | tee p2p-xfs.log
+          grep -q 'Success' p2p-xfs.log
+          sudo umount /mnt/nvme
+          echo "both tests passed on $(uname -r)"
+          EOF
+
+      - name: Show the guest's kernel messages on failure
+        if: failure() && steps.fleet.outputs.stack-dir != ''
+        run: |
+          ssh -F "$QEMU_TOOL_SSH_CONFIG" -o ConnectTimeout=10 vm1 \
+            "uname -r; sudo dmesg | tail -n 150" || true
+          qemu-tool compose ps --all || true
+
+      - name: Tear the fleet down
+        id: down
+        if: always() && steps.fleet.outputs.stack-dir != ''
+        uses: sbates130272/qemu-tool-action@v2.2.0
+        with:
+          operation: down
+
+      - name: Upload the fleet's logs
+        if: always() && steps.down.outputs.logs-dir != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-kernel-vm-logs
+          path: ${{ steps.down.outputs.logs-dir }}
+          if-no-files-found: ignore
+          retention-days: 14
+
   # Separate from the build so that only this job can write to the repo.
+  # Only a kernel that passed the P2P tests is published.
   publish:
     name: publish
     if: github.event_name == 'workflow_dispatch' && inputs.publish
-    needs: build
+    needs: [build, vm-test]
     runs-on: ubuntu-latest
     permissions:
       contents: write

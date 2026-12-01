@@ -12,6 +12,15 @@ All notable changes to this project will be documented in this file.
   headers packages as the release `golden-kernel-7.2.6-dmabuf-<rev>` for the
   qemu-minimal golden guest image.
 
+### Changed
+
+- **VM-based P2P tests** — moved from `dmabuf-vm-test.yml` to a `vm-test` job
+  in the `golden-kernel` workflow, on `qemu-tool-action`. It installs the
+  kernel that was just built in a guest with an emulated GPU and NVMe and
+  runs `userspace/amdgpu-dmabuf-io` against the raw device and an XFS file,
+  which the old workflow had stopped doing. A release is published only after
+  it passes.
+
 ### Fixed
 
 - **`ktool build-ernic-bundle`** — the rdma-core base commit comes from

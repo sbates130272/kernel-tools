@@ -10,7 +10,8 @@ requires-python = ">=3.10"
 license = "MIT"
 authors = [{name = "Stephen Bates"}]
 # dmabuf-test drives the vfio-user-rocjitsu-vm compose stack, which
-# qemu-tool 2.0.0 removed.
+# qemu-tool 2.0.0 removed. CI runs the P2P tests through qemu-tool-action
+# instead (the golden-kernel workflow); this bound is for local use.
 dependencies = ["qemu-tool<2", "argcomplete"]
 keywords = ["kernel", "linux", "dkms", "amdgpu", "dmabuf", "p2p", "arm64", "riscv", "cross-compile"]
 classifiers = [
