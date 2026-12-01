@@ -12,7 +12,7 @@
 [![Docker Fast Build AMDGPU](https://github.com/sbates130272/kernel-tools/actions/workflows/docker-fast-build-amdgpu-test.yml/badge.svg)](https://github.com/sbates130272/kernel-tools/actions/workflows/docker-fast-build-amdgpu-test.yml)
 [![Init Update](https://github.com/sbates130272/kernel-tools/actions/workflows/init-update-test.yml/badge.svg)](https://github.com/sbates130272/kernel-tools/actions/workflows/init-update-test.yml)
 [![Release](https://github.com/sbates130272/kernel-tools/actions/workflows/kernel-tools-release.yml/badge.svg)](https://github.com/sbates130272/kernel-tools/actions/workflows/kernel-tools-release.yml)
-[![DMA-BUF VM Test](https://github.com/sbates130272/kernel-tools/actions/workflows/dmabuf-vm-test.yml/badge.svg)](https://github.com/sbates130272/kernel-tools/actions/workflows/dmabuf-vm-test.yml)
+[![Golden kernel and P2P VM test](https://github.com/sbates130272/kernel-tools/actions/workflows/golden-kernel.yml/badge.svg)](https://github.com/sbates130272/kernel-tools/actions/workflows/golden-kernel.yml)
 [![KNOD](https://img.shields.io/badge/KNOD-RFC%20v1-orange.svg)](https://lore.kernel.org/dri-devel/20260719175857.4071636-1-ap420073@gmail.com/)
 [![io_uring DMA-BUF](https://img.shields.io/badge/io__uring%20DMA--BUF-v11%20for--next-green.svg)](https://github.com/anuj7781/linux-kernel/tree/anuj/fs-dmabuf-rfc-v11-desc-v2)
 [![amdgpu no-large-BAR](https://img.shields.io/badge/amdgpu-no--large--BAR-blue.svg)](patches/amdgpu-no-large-bar/README.md)
@@ -25,13 +25,13 @@ end-to-end DMA-BUF P2P validation.
 ## Installation
 
 ```bash
-pipx install ktool
+uv tool install ktool
 ```
 
 Or from a checkout:
 
 ```bash
-pip install ./ktool
+uv tool install ./ktool
 ```
 
 Run `ktool --help` to see all subcommands.  A man page is bundled with the

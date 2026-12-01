@@ -1,0 +1,320 @@
+name: golden-kernel
+
+# Builds the kernel the qemu-minimal rocm-golden guest image installs:
+# a stable tag plus patches/dmabuf-72x-backport, with the config of the
+# kernel.ubuntu.com mainline build of that tag. See
+# scripts/build-golden-kernel.sh.
+#
+# A push that touches the series, the script or the P2P test builds the
+# kernel, boots it in a guest with an emulated GPU and NVMe
+# (qemu-tool-action) and runs userspace/amdgpu-dmabuf-io against the raw
+# device and an XFS file. Only a manual run with publish=true then makes a
+# release, golden-kernel-<release>-<rev>, whose tar file and sha256
+# qemu-minimal pins in ansible/playbooks/vm-rocm-golden.yml
+# (golden_kernel_url, golden_kernel_sha256). A release is never replaced: a
+# new build is a new rev.
+
+on:
+  workflow_dispatch:
+    inputs:
+      rev:
+        description: Package revision; the release is golden-kernel-<release>-<rev>
+        required: true
+        default: "1"
+      publish:
+        description: Publish the build as a release
+        type: boolean
+        default: false
+  push:
+    paths:
+      - 'patches/dmabuf-72x-backport/**'
+      - 'scripts/build-golden-kernel.sh'
+      - 'userspace/amdgpu-dmabuf-io/**'
+      - '.github/workflows/golden-kernel.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # The guest's release: the modules a bake builds against these headers
+  # are compiled by this gcc.
+  BUILD_IMAGE: ubuntu:26.04
+  REV: ${{ inputs.rev || '0' }}
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Check out kernel-tools
+        uses: actions/checkout@v4.3.1
+
+      # The build is hours cold. A run that changes neither the series nor
+      # the script (a change to the P2P test, say) takes the packages an
+      # earlier run of the same rev built.
+      - name: Restore a build of the same inputs
+        id: built
+        uses: actions/cache@v6
+        with:
+          path: out
+          key: golden-kernel-out-${{ env.REV }}-${{ env.BUILD_IMAGE }}-${{ hashFiles('patches/dmabuf-72x-backport/*.patch', 'scripts/build-golden-kernel.sh') }}
+
+      # The mainline config builds some 6700 modules with debug info (BTF
+      # needs it), which does not fit beside the runner's preinstalled
+      # toolchains.
+      - name: Free disk space
+        if: steps.built.outputs.cache-hit != 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+            /opt/hostedtoolcache /usr/local/share/boost /usr/local/.ghcup \
+            /usr/share/swift /usr/local/share/powershell
+          docker image prune -af >/dev/null
+          df -h /
+
+      - name: Restore the compiler cache
+        if: steps.built.outputs.cache-hit != 'true'
+        uses: actions/cache@v6
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: golden-kernel-ccache-${{ github.run_id }}
+          restore-keys: golden-kernel-ccache-
+
+      - name: Build
+        if: steps.built.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$PWD/.ccache" "$PWD/work" "$PWD/out"
+          docker run --rm \
+            -v "$PWD:/src" -w /src \
+            -e CCACHE_DIR=/src/.ccache -e CCACHE_MAXSIZE=8G \
+            -e REV \
+            "$BUILD_IMAGE" bash -euxc '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq
+              apt-get install -y -qq bc bison build-essential ca-certificates \
+                ccache cpio curl debhelper dwarves fakeroot flex gawk git \
+                kmod libdw-dev libelf-dev libssl-dev openssl python3 rsync \
+                zstd
+              export PATH=/usr/lib/ccache:$PATH
+              git config --global --add safe.directory "*"
+              scripts/build-golden-kernel.sh --work /src/work --out /src/out \
+                --rev "$REV"
+              ccache -s
+              rm -rf /src/work
+            '
+          sudo chown -R "$(id -u):$(id -g)" out .ccache
+
+      - name: Summarise the build
+        run: |
+          ls -l out
+          {
+            echo '### golden kernel'
+            echo '```'
+            cat out/kernel-build.json
+            cat out/*.tar.sha256
+            echo '```'
+            echo 'Config, against the mainline build:'
+            echo '```'
+            cat out/config-*.diff
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the build
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-kernel
+          path: |
+            out/*.tar
+            out/*.tar.sha256
+            out/kernel-build.json
+            out/config-*
+          retention-days: 14
+
+  # The kernel that was just built, in a guest: an emulated gfx1250 GPU
+  # (rocjitsu) and an NVMe namespace. The guest image has a stock kernel, so
+  # the packages are installed and the fleet is restarted on them first.
+  vm-test:
+    name: P2P tests in a VM
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out kernel-tools
+        uses: actions/checkout@v4.3.1
+
+      - name: Download the build
+        uses: actions/download-artifact@v8
+        with:
+          name: golden-kernel
+          path: out
+
+      - name: Unpack the kernel packages
+        run: |
+          mkdir kernel
+          tar -C kernel -xf out/golden-kernel-*.tar
+          ls -l kernel
+
+      - name: Boot the guest and install the kernel in it
+        id: fleet
+        uses: sbates130272/qemu-tool-action@v2.2.0
+        with:
+          qemu-tool-version: 3.0.0
+          vm-count: 1
+          gpu: required
+          diagnostics: true
+          copy: |
+            kernel:kernel
+            userspace/amdgpu-dmabuf-io:amdgpu-dmabuf-io
+          run: |
+            kver=$(dpkg-deb -f linux-image-*.deb Package)
+            kver=${kver#linux-image-}
+            echo "installing $kver over $(uname -r)"
+            # Headers first: the image's postinst builds the DKMS modules.
+            sudo dpkg -i linux-headers-*.deb
+            sudo dpkg -i linux-image-*.deb
+            sudo dkms autoinstall -k "$kver"
+            sudo dkms status
+            sudo modinfo -k "$kver" -F filename amdgpu
+            # The menu entry ids come from the grub.cfg the packages' postinst
+            # just wrote. The file name sorts after the image's own
+            # 99-rocm-ernic-kernel.cfg, which pins the stock kernel.
+            submenu=$(sudo grep -m1 -o "gnulinux-advanced-[^']*" /boot/grub/grub.cfg | head -1)
+            entry=$(sudo grep -m1 -o "gnulinux-${kver}-advanced-[^']*" /boot/grub/grub.cfg | head -1)
+            [ -n "$submenu" ] && [ -n "$entry" ]
+            echo "GRUB_DEFAULT=\"${submenu}>${entry}\"" |
+              sudo tee /etc/default/grub.d/zz-kernel-under-test.cfg
+            sudo grub-editenv /boot/grub/grubenv unset next_entry
+            sudo update-grub
+            sudo grep -n 'set default=' /boot/grub/grub.cfg
+            sudo grep -q "set default=\"${submenu}>${entry}\"" /boot/grub/grub.cfg
+            echo "$kver" > ~/kernel-under-test
+
+      # Down and up, not a reboot in the guest: the device emulators have to
+      # start again with it. The guest's disk is kept.
+      - name: Restart the fleet on the new kernel
+        run: |
+          ssh() { command ssh -F "$QEMU_TOOL_SSH_CONFIG" -o ConnectTimeout=10 "$@"; }
+          kver=$(ssh vm1 cat kernel-under-test)
+          ssh vm1 sudo systemctl poweroff || true
+          qemu-tool compose down
+          qemu-tool compose up --detach
+          for _ in $(seq 90); do
+            got=$(ssh vm1 uname -r 2>/dev/null || true)
+            [ "$got" = "$kver" ] && break
+            sleep 10
+          done
+          [ "$got" = "$kver" ] || {
+            echo "::error::the guest runs '$got', not $kver"
+            qemu-tool compose ps --all || true
+            exit 1
+          }
+          echo "guest is on $got"
+          ssh vm1 "sudo grep -w bdev_init_dma_buf_io_ctx /proc/kallsyms"
+
+      # As qemu-minimal does it: a retry is amdgpu-probe again, never rmmod.
+      - name: Load amdgpu in the guest
+        run: |
+          ssh() { command ssh -F "$QEMU_TOOL_SSH_CONFIG" "$@"; }
+          for attempt in 1 2 3; do
+            ssh vm1 "sudo timeout 120 /usr/local/bin/amdgpu-probe" || true
+            gpus=$(ssh vm1 "cat /sys/class/kfd/kfd/topology/nodes/*/gpu_id 2>/dev/null | grep -vc '^0$'" || true)
+            if [ "${gpus:-0}" -ge 1 ]; then
+              echo "KFD GPU nodes: $gpus"
+              exit 0
+            fi
+            echo "no KFD GPU node after attempt $attempt: $(ssh vm1 /usr/local/bin/amdgpu-probe --status || echo unknown)"
+          done
+          echo "::error::no KFD GPU node after 3 amdgpu-probe attempts"
+          exit 1
+
+      - name: Run the P2P tests
+        timeout-minutes: 20
+        run: |
+          ssh -F "$QEMU_TOOL_SSH_CONFIG" vm1 bash -s <<'EOF'
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq liburing-dev libdrm-dev xfsprogs
+          cd ~/amdgpu-dmabuf-io
+          make
+          lsblk
+          dev=$(lsblk -dn -o NAME,TYPE | awk '$2=="disk" && $1 ~ /^nvme/ {print "/dev/" $1; exit}')
+          [ -n "$dev" ] || { echo "no NVMe namespace in the guest"; exit 1; }
+          if lsblk -n -o MOUNTPOINT "$dev" | grep -q .; then
+            echo "$dev is in use, not a scratch device"; exit 1
+          fi
+
+          echo "=== raw NVMe: $dev ==="
+          sudo ./test_p2p_io "$dev" 2>&1 | tee p2p-raw.log
+          grep -q 'Success' p2p-raw.log
+
+          echo "=== XFS file ==="
+          sudo modprobe xfs
+          sudo mkfs.xfs -q -f "$dev"
+          sudo mkdir -p /mnt/nvme
+          sudo mount "$dev" /mnt/nvme
+          sudo dd if=/dev/zero of=/mnt/nvme/test.bin bs=4M count=1 status=none
+          sudo ./test_p2p_io /mnt/nvme/test.bin 2>&1 | tee p2p-xfs.log
+          grep -q 'Success' p2p-xfs.log
+          sudo umount /mnt/nvme
+          echo "both tests passed on $(uname -r)"
+          EOF
+
+      - name: Show the guest's kernel messages on failure
+        if: failure() && steps.fleet.outputs.stack-dir != ''
+        run: |
+          ssh -F "$QEMU_TOOL_SSH_CONFIG" -o ConnectTimeout=10 vm1 \
+            "uname -r; sudo dmesg | tail -n 150" || true
+          qemu-tool compose ps --all || true
+
+      - name: Tear the fleet down
+        id: down
+        if: always() && steps.fleet.outputs.stack-dir != ''
+        uses: sbates130272/qemu-tool-action@v2.2.0
+        with:
+          operation: down
+
+      - name: Upload the fleet's logs
+        if: always() && steps.down.outputs.logs-dir != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-kernel-vm-logs
+          path: ${{ steps.down.outputs.logs-dir }}
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # Separate from the build so that only this job can write to the repo.
+  # Only a kernel that passed the P2P tests is published.
+  publish:
+    name: publish
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    needs: [build, vm-test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download the build
+        uses: actions/download-artifact@v8
+        with:
+          name: golden-kernel
+          path: out
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tarball=$(basename out/golden-kernel-*.tar)
+          tag=${tarball%.tar}
+          (cd out && sha256sum -c "$tarball.sha256")
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::error::release $tag exists; a published kernel is not replaced. Use another rev."
+            exit 1
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" \
+            --title "$tag" \
+            --notes "Kernel for the qemu-minimal rocm-golden guest image. sha256: $(cut -d' ' -f1 "out/$tarball.sha256")" \
+            "out/$tarball" "out/$tarball.sha256" out/kernel-build.json out/config-*

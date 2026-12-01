@@ -37,6 +37,7 @@
  *   - libmnl >= 1.0
  */
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <net/if.h>

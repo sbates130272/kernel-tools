@@ -7,5 +7,9 @@ kernel_tag: v7.2.15
 # rocm-ernic commit to use for ionic/RDMA/P4 DKMS modules
 ernic_source_pin: 61b934a3d9d8ae54fcf1691dceaa226e84aac19b
 
+# rdma-core commit the rocm-ernic rdma-core patches apply to: the base named
+# in ansible/files/patches/rdma-core/README.md at ernic_source_pin
+rdma_core_pin: bd3282a1cf1025c7869a8664c2d54266a4dded44
+
 # ionic kernel compatibility pin (major.minor check only in Ansible)
 ionic_kernel_pin: v7.2.6

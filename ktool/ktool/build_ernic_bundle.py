@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import textwrap
@@ -96,8 +97,9 @@ def register(sub: argparse._SubParsersAction) -> None:
     default_ionic_ref = pins.get("ionic_kernel_pin", default_tag)
     p.add_argument("--ionic-kernel-ref", default=default_ionic_ref,
                    help="Kernel ref for ionic sparse-clone (default: from ernic-pins.yml)")
-    p.add_argument("--rdma-core-sha", default="",
-                   help="rdma-core commit SHA to check out (read from ernic repo if empty)")
+    p.add_argument("--rdma-core-sha", default=pins.get("rdma_core_pin", ""),
+                   help="rdma-core commit SHA to check out (default: from "
+                        "ernic-pins.yml, else the ernic repo's patches README)")
     p.add_argument("--skip-kernel", action="store_true",
                    help="Skip kernel build (reuse existing debs in dist-dir)")
     p.add_argument("--skip-amdgpu", action="store_true",
@@ -535,6 +537,17 @@ def _build_config_deb(work: Path, dist: Path, ernic_src: Path) -> None:
 # Step 5: rdma-core
 # ---------------------------------------------------------------------------
 
+def _rdma_core_base_from_readme(text: str) -> str:
+    """Return the commit a line about the base, a SHA or a commit names."""
+    for line in text.splitlines():
+        if not re.search(r"base|sha|commit", line, re.IGNORECASE):
+            continue
+        m = re.search(r"\b[0-9a-fA-F]{12,40}\b", line)
+        if m:
+            return m.group(0)
+    return ""
+
+
 def _build_rdma_core_deb(args: argparse.Namespace, work: Path, dist: Path,
                          ernic_src: Path) -> None:
     print("[5/5] Building rdma-core .deb ...")
@@ -544,24 +557,17 @@ def _build_rdma_core_deb(args: argparse.Namespace, work: Path, dist: Path,
     if not rdma_patches_dir.is_dir():
         die(f"rdma-core patches not found at {rdma_patches_dir}")
 
-    # Determine SHA: from args, or from a README in the patches dir
+    # Determine SHA: from args or ernic-pins.yml, else the README in the
+    # patches dir. Never HEAD: the series only applies to its base.
     sha = args.rdma_core_sha
     if not sha:
         readme = rdma_patches_dir / "README.md"
         if readme.exists():
-            for line in readme.read_text().splitlines():
-                if line.strip().startswith("Base") or "sha" in line.lower() or "commit" in line.lower():
-                    parts = line.split()
-                    # take the last token that looks like a 40-char hex SHA
-                    for tok in reversed(parts):
-                        if len(tok) >= 12 and all(c in "0123456789abcdefABCDEF" for c in tok.strip("`")):
-                            sha = tok.strip("`")
-                            break
-                if sha:
-                    break
+            sha = _rdma_core_base_from_readme(readme.read_text())
         if not sha:
-            sha = "HEAD"
-            print("  Warning: could not determine rdma-core SHA from README; using HEAD")
+            die("no rdma-core base commit: pass --rdma-core-sha, set "
+                "rdma_core_pin in ernic-pins.yml, or name the base in "
+                f"{readme}")
 
     rdma_src = work / "rdma-core"
     if not rdma_src.exists():

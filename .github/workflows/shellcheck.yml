@@ -20,4 +20,5 @@ jobs:
       - name: Run shellcheck on remaining shell scripts
         run: |
           shellcheck -x \
-            scripts/release.sh
+            scripts/release.sh \
+            scripts/build-golden-kernel.sh

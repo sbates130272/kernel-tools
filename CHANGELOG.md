@@ -4,6 +4,32 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`scripts/build-golden-kernel.sh`** and the `golden-kernel` workflow — build
+  `v7.2.6` plus `patches/dmabuf-72x-backport` with the kernel.ubuntu.com
+  mainline config (Rust off) as `7.2.6-dmabuf`, and publish the image and
+  headers packages as the release `golden-kernel-7.2.6-dmabuf-<rev>` for the
+  qemu-minimal golden guest image.
+
+### Changed
+
+- **VM-based P2P tests** — moved from `dmabuf-vm-test.yml` to a `vm-test` job
+  in the `golden-kernel` workflow, on `qemu-tool-action`. It installs the
+  kernel that was just built in a guest with an emulated GPU and NVMe and
+  runs `userspace/amdgpu-dmabuf-io` against the raw device and an XFS file,
+  which the old workflow had stopped doing. A release is published only after
+  it passes.
+
+### Fixed
+
+- **`ktool build-ernic-bundle`** — the rdma-core base commit comes from
+  `rdma_core_pin` in `ernic-pins.yml`, or from the rocm-ernic patches README,
+  whose heading the parser used to miss. It no longer falls back to `HEAD`,
+  where the series stopped applying.
+- **`ktool dmabuf-test`** — depend on `qemu-tool<2`; 2.0.0 removed the
+  `vfio-user-rocjitsu-vm` compose stack the test drives.
+
 ## [0.1.0] - 2026-10-22
 
 ### Added
