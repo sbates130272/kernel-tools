@@ -1,0 +1,148 @@
+name: golden-kernel
+
+# Builds the kernel the qemu-minimal rocm-golden guest image installs:
+# a stable tag plus patches/dmabuf-72x-backport, with the config of the
+# kernel.ubuntu.com mainline build of that tag. See
+# scripts/build-golden-kernel.sh.
+#
+# A push that touches the series or the script builds and uploads a
+# workflow artifact, to show the series still builds. Only a manual run
+# with publish=true makes a release, golden-kernel-<release>-<rev>, whose
+# tar file and sha256 qemu-minimal pins in ansible/playbooks/
+# vm-rocm-golden.yml (golden_kernel_url, golden_kernel_sha256). A release
+# is never replaced: a new build is a new rev.
+
+on:
+  workflow_dispatch:
+    inputs:
+      rev:
+        description: Package revision; the release is golden-kernel-<release>-<rev>
+        required: true
+        default: "1"
+      publish:
+        description: Publish the build as a release
+        type: boolean
+        default: false
+  push:
+    paths:
+      - 'patches/dmabuf-72x-backport/**'
+      - 'scripts/build-golden-kernel.sh'
+      - '.github/workflows/golden-kernel.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # The guest's release: the modules a bake builds against these headers
+  # are compiled by this gcc.
+  BUILD_IMAGE: ubuntu:26.04
+  REV: ${{ inputs.rev || '0' }}
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Check out kernel-tools
+        uses: actions/checkout@v4.3.1
+
+      # The mainline config builds some 6700 modules with debug info (BTF
+      # needs it), which does not fit beside the runner's preinstalled
+      # toolchains.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+            /opt/hostedtoolcache /usr/local/share/boost /usr/local/.ghcup \
+            /usr/share/swift /usr/local/share/powershell
+          docker image prune -af >/dev/null
+          df -h /
+
+      - name: Restore the compiler cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: golden-kernel-ccache-${{ github.run_id }}
+          restore-keys: golden-kernel-ccache-
+
+      - name: Build
+        run: |
+          mkdir -p "$PWD/.ccache" "$PWD/work" "$PWD/out"
+          docker run --rm \
+            -v "$PWD:/src" -w /src \
+            -e CCACHE_DIR=/src/.ccache -e CCACHE_MAXSIZE=8G \
+            -e REV \
+            "$BUILD_IMAGE" bash -euxc '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq
+              apt-get install -y -qq bc bison build-essential ca-certificates \
+                ccache cpio curl debhelper dwarves fakeroot flex gawk git \
+                kmod libdw-dev libelf-dev libssl-dev openssl python3 rsync \
+                zstd
+              export PATH=/usr/lib/ccache:$PATH
+              git config --global --add safe.directory "*"
+              scripts/build-golden-kernel.sh --work /src/work --out /src/out \
+                --rev "$REV"
+              ccache -s
+              rm -rf /src/work
+            '
+          sudo chown -R "$(id -u):$(id -g)" out .ccache
+          ls -l out
+          {
+            echo '### golden kernel'
+            echo '```'
+            cat out/kernel-build.json
+            cat out/*.tar.sha256
+            echo '```'
+            echo 'Config, against the mainline build:'
+            echo '```'
+            cat out/config-*.diff
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the build
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-kernel
+          path: |
+            out/*.tar
+            out/*.tar.sha256
+            out/kernel-build.json
+            out/config-*
+          retention-days: 14
+
+  # Separate from the build so that only this job can write to the repo.
+  publish:
+    name: publish
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download the build
+        uses: actions/download-artifact@v8
+        with:
+          name: golden-kernel
+          path: out
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tarball=$(basename out/golden-kernel-*.tar)
+          tag=${tarball%.tar}
+          (cd out && sha256sum -c "$tarball.sha256")
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::error::release $tag exists; a published kernel is not replaced. Use another rev."
+            exit 1
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" \
+            --title "$tag" \
+            --notes "Kernel for the qemu-minimal rocm-golden guest image. sha256: $(cut -d' ' -f1 "out/$tarball.sha256")" \
+            "out/$tarball" "out/$tarball.sha256" out/kernel-build.json out/config-*

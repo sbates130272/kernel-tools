@@ -119,3 +119,31 @@ amdgpu DKMS `roc-7.2.x` has unresolved API incompatibilities with the
 `dma_fence.lock` removal, `shmem_file_setup` signature, `drm_client_dev_*`
 arg count). These require additional KCL patches beyond scope. `/dev/kfd`
 is therefore absent from the current VM state.
+
+## v7.2.6, and the kernel for the qemu-minimal golden image
+
+The 20 patches apply to `v7.2.6`
+(`500df175a7f9e6bc1a9c328590ca5150f84f9ff0`) as they are, with no fuzz;
+some hunks land at an offset. Checked on 2026-11-30 with `patch -p1
+--fuzz=0`, each patch in order on a clean tree, and by
+`scripts/build-golden-kernel.sh`, which uses `git apply --index`.
+
+Tried the same day and not carried further:
+
+- `v7.2.15`, the last 7.2 release: 19 of 20 apply; fixup 0019 fails its one
+  hunk in `io_uring/rw.c`.
+- `v7.3.7`: 0001, 0004, 0005, 0016 and the fixups 0018 and 0019 fail. The
+  fixups undo renames 7.3 already has, so a 7.3 base wants the upstream 17
+  patches reworked, not this series.
+
+The series is in mainline from 7.4 (`io_uring/dma-buf.c` is in `v7.4-rc5`).
+
+`scripts/build-golden-kernel.sh` builds `v7.2.6` plus this series with the
+config of the kernel.ubuntu.com mainline build of the same tag (every
+module, not `localmodconfig`), as `7.2.6-dmabuf`, and packs the image and
+headers packages into one tar file. Rust is the one deliberate difference
+from the mainline config: `CONFIG_RUST` is turned off, so the Rust-only
+drivers (`DRM_NOVA`, `NOVA_CORE`, `AMCC_QT2025_PHY`) are not built. `.github/workflows/golden-kernel.yml`
+runs it and, on a manual run with `publish=true`, publishes the tar file as
+the release `golden-kernel-7.2.6-dmabuf-<rev>`. qemu-minimal pins that
+file's URL and sha256 in `ansible/playbooks/vm-rocm-golden.yml`.

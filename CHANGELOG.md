@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`scripts/build-golden-kernel.sh`** and the `golden-kernel` workflow — build
+  `v7.2.6` plus `patches/dmabuf-72x-backport` with the kernel.ubuntu.com
+  mainline config (Rust off) as `7.2.6-dmabuf`, and publish the image and
+  headers packages as the release `golden-kernel-7.2.6-dmabuf-<rev>` for the
+  qemu-minimal golden guest image.
+
 ## [0.1.0] - 2026-10-22
 
 ### Added
