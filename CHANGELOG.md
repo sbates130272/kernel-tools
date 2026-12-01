@@ -20,6 +20,9 @@ All notable changes to this project will be documented in this file.
   runs `userspace/amdgpu-dmabuf-io` against the raw device and an XFS file,
   which the old workflow had stopped doing. A release is published only after
   it passes.
+  The kernel build is gated on its inputs: a push that leaves the series and
+  the build script as they were at the newest `golden-kernel` release tests
+  that release's kernel and builds nothing.
 
 - **`ktool dmabuf-test`** — rewritten for qemu-tool 3. It no longer boots a
   VM or builds a kernel; it works on a guest that is already up (from
