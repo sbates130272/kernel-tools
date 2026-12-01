@@ -35,7 +35,7 @@ builds, kernel configuration, DKMS module management, remote VM kernel
 installation, and DMA-BUF P2P testing.
 
 ```bash
-pipx install ktool
+uv tool install ktool
 
 # Build a kernel deb/rpm package from a remote branch
 ktool build-kernel --remote https://github.com/anuj7781/linux-kernel \\

@@ -25,13 +25,13 @@ end-to-end DMA-BUF P2P validation.
 ## Installation
 
 ```bash
-pipx install ktool
+uv tool install ktool
 ```
 
 Or from a checkout:
 
 ```bash
-pip install ./ktool
+uv tool install ./ktool
 ```
 
 Run `ktool --help` to see all subcommands.  A man page is bundled with the
