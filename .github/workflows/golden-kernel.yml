@@ -179,11 +179,18 @@ jobs:
             sudo dkms autoinstall -k "$kver"
             sudo dkms status
             sudo modinfo -k "$kver" -F filename amdgpu
-            root_uuid=$(awk '$2=="/" {sub("UUID=","",$1); print $1}' /etc/fstab | head -1)
-            echo "GRUB_DEFAULT=\"gnulinux-advanced-${root_uuid}>gnulinux-${kver}-advanced-${root_uuid}\"" |
-              sudo tee /etc/default/grub.d/99-pinned-kernel.cfg
+            # The menu entry ids come from the grub.cfg the packages' postinst
+            # just wrote. The file name sorts after the image's own
+            # 99-rocm-ernic-kernel.cfg, which pins the stock kernel.
+            submenu=$(sudo grep -m1 -o "gnulinux-advanced-[^']*" /boot/grub/grub.cfg | head -1)
+            entry=$(sudo grep -m1 -o "gnulinux-${kver}-advanced-[^']*" /boot/grub/grub.cfg | head -1)
+            [ -n "$submenu" ] && [ -n "$entry" ]
+            echo "GRUB_DEFAULT=\"${submenu}>${entry}\"" |
+              sudo tee /etc/default/grub.d/zz-kernel-under-test.cfg
             sudo grub-editenv /boot/grub/grubenv unset next_entry
             sudo update-grub
+            sudo grep -n 'set default=' /boot/grub/grub.cfg
+            sudo grep -q "set default=\"${submenu}>${entry}\"" /boot/grub/grub.cfg
             echo "$kver" > ~/kernel-under-test
 
       # Down and up, not a reboot in the guest: the device emulators have to
