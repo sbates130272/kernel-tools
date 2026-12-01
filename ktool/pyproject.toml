@@ -9,7 +9,9 @@ description = "Kernel development tools: cross-compile, build, DKMS, and DMA-BUF
 requires-python = ">=3.10"
 license = "MIT"
 authors = [{name = "Stephen Bates"}]
-dependencies = ["qemu-tool", "argcomplete"]
+# dmabuf-test drives the vfio-user-rocjitsu-vm compose stack, which
+# qemu-tool 2.0.0 removed.
+dependencies = ["qemu-tool<2", "argcomplete"]
 keywords = ["kernel", "linux", "dkms", "amdgpu", "dmabuf", "p2p", "arm64", "riscv", "cross-compile"]
 classifiers = [
     "Development Status :: 3 - Alpha",

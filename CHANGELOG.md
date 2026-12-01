@@ -12,6 +12,15 @@ All notable changes to this project will be documented in this file.
   headers packages as the release `golden-kernel-7.2.6-dmabuf-<rev>` for the
   qemu-minimal golden guest image.
 
+### Fixed
+
+- **`ktool build-ernic-bundle`** — the rdma-core base commit comes from
+  `rdma_core_pin` in `ernic-pins.yml`, or from the rocm-ernic patches README,
+  whose heading the parser used to miss. It no longer falls back to `HEAD`,
+  where the series stopped applying.
+- **`ktool dmabuf-test`** — depend on `qemu-tool<2`; 2.0.0 removed the
+  `vfio-user-rocjitsu-vm` compose stack the test drives.
+
 ## [0.1.0] - 2026-10-22
 
 ### Added
