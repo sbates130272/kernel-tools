@@ -124,7 +124,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: golden-kernel
           path: |
@@ -279,7 +279,7 @@ jobs:
 
       - name: Upload the fleet's logs
         if: always() && steps.down.outputs.logs-dir != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: golden-kernel-vm-logs
           path: ${{ steps.down.outputs.logs-dir }}
