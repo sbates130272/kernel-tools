@@ -299,18 +299,15 @@ jobs:
       # up so the guest and the device emulators start on the new kernel,
       # loads amdgpu and reads from the raw namespace and an XFS file.
       #
-      # Every read is done into a system-memory dma-buf, compared with the
-      # storage, and that comparison has to hold: it checks the kernel. The
-      # same reads into GPU memory have to complete. Their comparison is
-      # recorded and not required (--gpu-verify report): the first run that
-      # compared found the GPU buffer unchanged after a read that had
-      # completed, and whether that is this emulated fleet, the test or the
-      # kernel is not known yet. The record says which reads were verified.
+      # Every read is done twice, into a system-memory dma-buf and into GPU
+      # memory, and what arrived is compared with the storage. Both have to
+      # hold. The system-memory one checks the kernel with no GPU involved,
+      # so a failure of the GPU one alone points at the GPU side.
       - name: Install the kernel in the guest and run the P2P tests
         timeout-minutes: 60
         run: >-
           ktool dmabuf-test --kernel-tar out/*.tar
-          --gpu-verify report --results p2p-results.json
+          --results p2p-results.json
 
       # What was tested, for whoever publishes this kernel to attach to it.
       - name: Record the VM test
@@ -331,14 +328,13 @@ jobs:
               "result": "passed",
               "kernel": kernel.get("name", kernel["kernel_release"]),
               "kernel_release": p2p["kernel_release"],
-              # What "passed" covers: every read completed, and the
-              # system-memory ones compared equal to the storage.
+              # Every read completed and compared equal to the storage.
               "system_memory_data_verified": verified("udmabuf"),
               "gpu_memory_data_verified": verified("GPU"),
               "reads": reads,
               "guest": "qemu-tool %s default fleet, 1 guest: gfx1250 GPU "
                        "(rocjitsu), NVMe namespace" % e["QEMU_TOOL_VERSION"],
-              "command": "ktool dmabuf-test --kernel-tar --gpu-verify report",
+              "command": "ktool dmabuf-test --kernel-tar",
               "kernel_tools_commit": e["GITHUB_SHA"],
               "run": "%s/%s/actions/runs/%s" % (
                   e["GITHUB_SERVER_URL"], e["GITHUB_REPOSITORY"],

@@ -13,7 +13,16 @@
 # replaced.
 #
 # Layers: the image and headers packages, the config, its diff against the
-# mainline config, and the patch series as a tar file.
+# mainline config, and the patch series as a tar file. The two packages are
+# the only layers of type application/vnd.debian.binary-package, which is how
+# an installer picks them out; anything else that ever ships gets another
+# type.
+#
+# A consumer decides from the manifest, before pulling: the release, the
+# package version, the architecture and whether the image package carries
+# its modules are all annotations. The tag is for people; it is not always
+# the release (7.2.6-dmabuf1-b1 reports 7.2.6-dmabuf), so nothing should
+# parse it.
 set -euo pipefail
 
 NS=io.github.sbates130272.kernel-tools
@@ -94,6 +103,20 @@ for f in "$image" "$headers" "config-$release" "config-$release.diff" \
     [ -f "$f" ] || die "no $f in $DIR"
 done
 
+# Read from the packages themselves, not assumed. An image package that
+# carries its modules is what an installer that takes only the image and the
+# headers needs.
+arch=$(dpkg-deb -f "$image" Architecture)
+[ "$(dpkg-deb -f "$headers" Architecture)" = "$arch" ] ||
+    die "$image and $headers are for different architectures"
+# grep -c, not -q: -q closes the pipe early and, under pipefail, dpkg-deb's
+# SIGPIPE would read as "no modules".
+if dpkg-deb -c "$image" | grep -c "/lib/modules/$release/kernel/" >/dev/null; then
+    modules_in_image=true
+else
+    modules_in_image=false
+fi
+
 if [ -n "$LAYOUT" ]; then
     target=(--oci-layout "$LAYOUT:$tag")
     shown="$LAYOUT:$tag"
@@ -116,6 +139,9 @@ oras push "${target[@]}" \
     --annotation "org.opencontainers.image.source=$SOURCE" \
     --annotation "org.opencontainers.image.revision=$(field kernel_tools_commit)" \
     --annotation "$NS.kernel-release=$release" \
+    --annotation "$NS.package-version=$(field package_version)" \
+    --annotation "$NS.architecture=$arch" \
+    --annotation "$NS.modules-in-image=$modules_in_image" \
     --annotation "$NS.build=$build" \
     --annotation "$NS.base-tag=$(field tag)" \
     --annotation "$NS.base-commit=$(field commit)" \
@@ -134,12 +160,23 @@ oras push "${target[@]}" \
 digest=$(oras manifest fetch --descriptor "${target[@]}" |
     python3 -c 'import json, sys; print(json.load(sys.stdin)["digest"])')
 
+# The test's verdict is in the referrer's annotations, so it can be read
+# with `oras discover` and no download.
 if [ -n "$VM_TEST" ]; then
     cp "$VM_TEST" vm-test.json
+    vm() {
+        python3 - "$1" <<'EOF'
+import json, sys
+value = json.load(open("vm-test.json")).get(sys.argv[1], "unknown")
+print(str(value).lower() if isinstance(value, bool) else value)
+EOF
+    }
     oras attach "${target[@]}" \
         --artifact-type "$TYPE.vm-test.v1+json" \
-        --annotation "$NS.vm-test.result=$(python3 -c \
-            'import json; print(json.load(open("vm-test.json"))["result"])')" \
+        --annotation "$NS.vm-test.result=$(vm result)" \
+        --annotation "$NS.vm-test.system-memory-data-verified=$(vm system_memory_data_verified)" \
+        --annotation "$NS.vm-test.gpu-memory-data-verified=$(vm gpu_memory_data_verified)" \
+        --annotation "$NS.vm-test.run=$(vm run)" \
         vm-test.json:application/json
 fi
 

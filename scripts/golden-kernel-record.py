@@ -31,6 +31,9 @@ def main() -> None:
         "kernel_release": e["RELEASE"],
         "package_version": e["PKGVERSION"],
         "build": e["BUILD_ID"],
+        "architecture": subprocess.run(
+            ["dpkg", "--print-architecture"], capture_output=True, text=True,
+            check=True).stdout.strip(),
         "created": datetime.datetime.now(datetime.timezone.utc)
         .strftime("%Y-%m-%dT%H:%M:%SZ"),
         "tag": e["TAG"],
