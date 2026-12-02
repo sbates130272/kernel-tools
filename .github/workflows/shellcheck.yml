@@ -21,4 +21,5 @@ jobs:
         run: |
           shellcheck -x \
             scripts/release.sh \
-            scripts/build-golden-kernel.sh
+            scripts/build-golden-kernel.sh \
+            scripts/publish-golden-kernel.sh

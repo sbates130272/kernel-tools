@@ -12,6 +12,27 @@ All notable changes to this project will be documented in this file.
   headers packages as the release `golden-kernel-7.2.6-dmabuf-<rev>` for the
   qemu-minimal golden guest image.
 
+- **Vectored dma-buf I/O** — patches 0021 to 0023 of
+  `patches/dmabuf-72x-backport` let `IORING_OP_READV_FIXED` and
+  `IORING_OP_WRITEV_FIXED` use a dma-buf registered buffer, one bio per
+  range, on a raw NVMe namespace and on XFS. `test_p2p_io` now compares the
+  buffer with the storage and does a vectored read of three ranges, and with
+  `--udmabuf` does both into a system-memory dma-buf, with no GPU involved.
+  `ktool dmabuf-test` runs every read both ways and reports each
+  (`--gpu-verify`, `--results`).
+- **`patches/dmabuf-nvme-rdma`** — an RFC patch giving `nvme-rdma` dma-buf
+  backed requests, for I/O between an NVMe-oF target and GPU memory. Compile
+  tested only, and not part of the kernel the `golden-kernel` workflow builds.
+
+- **Golden kernel naming and manifest** — the series has a version
+  (`patches/dmabuf-72x-backport/SERIES`), which is part of the kernel
+  release: `7.2.6-dmabuf2`. A release is `linux-<release>-b<build>` and is
+  also pushed to Docker Hub as an OCI artifact by
+  `scripts/publish-golden-kernel.sh`, with annotations saying what it is, a
+  config blob listing every patch with its sha256, the series itself as a
+  layer and the VM test's record attached. The workflow's `rev` input is now
+  `build`, and `republish` publishes an older release again under the scheme.
+
 ### Changed
 
 - **VM-based P2P tests** — moved from `dmabuf-vm-test.yml` to a `vm-test` job

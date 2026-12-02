@@ -41,8 +41,30 @@ CXX=/opt/rocm/bin/hipcc CXXFLAGS="-O3 -g" make
 sudo ./test_p2p_io /dev/nvme0n1
 ```
 
-The target device must support `O_DIRECT`. On success the program reports the
-number of bytes transferred directly into GPU VRAM.
+The target device must support `O_DIRECT`. The program only reads it. It does
+two reads of the first 4 MiB into GPU VRAM and copies the buffer back to
+compare it with what the storage holds:
+
+1. a fixed read of the whole buffer (`IORING_OP_READ_FIXED`);
+2. a vectored fixed read (`IORING_OP_READV_FIXED`) of three ranges of the
+   buffer, out of order and with gaps, which needs the vectored patches
+   (0021 to 0023 of `patches/dmabuf-72x-backport`).
+
+Put something other than zeros on the target first, or the comparison cannot
+tell a read that landed in the wrong place; the program says so when the
+target reads as zeros.
+
+Two options:
+
+- `--udmabuf` reads into a system-memory dma-buf (`/dev/udmabuf`) instead of
+  GPU VRAM and compares through a CPU mapping. No GPU is involved, so this
+  checks the kernel's path on its own.
+- `--verify=report` reports a buffer that does not match the storage, with
+  what the buffer does hold, without failing. The default is `strict`.
+
+Each read ends with a line such as
+`RESULT GPU vectored-read io=ok data=verified`, which `ktool dmabuf-test`
+collects.
 
 ## Notes
 

@@ -1,4 +1,9 @@
 #include <iostream>
+#include <string>
+#include <vector>
+#include <sys/mman.h>
+#include <sys/uio.h>
+#include <linux/udmabuf.h>
 #include <cstring>
 #include <fcntl.h>
 #include <unistd.h>
@@ -136,14 +141,290 @@ static int bo_alloc_dmabuf(size_t size,
     return static_cast<int>(shared_handle);
 }
 
-int main(int argc, char *argv[])
+// A system-memory dma-buf (udmabuf) with a CPU mapping of the same pages. It
+// needs no GPU, so a read into it checks the kernel's path on its own.
+static int udmabuf_alloc(size_t size, unsigned char **map_out)
 {
-    if (argc < 2) {
-        std::cerr << "Usage: " << argv[0] << " <nvme-device-or-file>\n"
-                  << "  The target must support O_DIRECT (e.g. /dev/nvme0n1).\n";
+    int memfd = memfd_create("test_p2p_io", MFD_ALLOW_SEALING);
+    if (memfd < 0) { perror("memfd_create"); return -1; }
+    if (ftruncate(memfd, size) < 0 ||
+        fcntl(memfd, F_ADD_SEALS, F_SEAL_SHRINK) < 0) {
+        perror("size and seal the memfd");
+        close(memfd);
+        return -1;
+    }
+    int dev = open("/dev/udmabuf", O_RDWR);
+    if (dev < 0) { perror("open /dev/udmabuf"); close(memfd); return -1; }
+
+    struct udmabuf_create create = {};
+    create.memfd = memfd;
+    create.flags = UDMABUF_FLAGS_CLOEXEC;
+    create.offset = 0;
+    create.size = size;
+    int dmabuf_fd = ioctl(dev, UDMABUF_CREATE, &create);
+    close(dev);
+    if (dmabuf_fd < 0) { perror("UDMABUF_CREATE"); close(memfd); return -1; }
+
+    void *map = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, memfd, 0);
+    close(memfd);
+    if (map == MAP_FAILED) { perror("mmap the memfd"); close(dmabuf_fd); return -1; }
+    *map_out = static_cast<unsigned char *>(map);
+    return dmabuf_fd;
+}
+
+// The buffer the reads land in, and how this program sees into it.
+struct buffer {
+    const char *kind = "";          // "GPU" or "udmabuf"
+    void *gpu_ptr = nullptr;        // hipMalloc'd memory, if any
+    unsigned char *map = nullptr;   // CPU mapping, for udmabuf
+    uint64_t dmabuf_offset = 0;     // where the buffer starts in the dma-buf
+    size_t size = 0;
+
+    bool can_check() const { return gpu_ptr || map; }
+
+    bool fill(unsigned char c) const
+    {
+        if (map) { memset(map, c, size); return true; }
+        if (!gpu_ptr) return true;
+        if (hipMemset(gpu_ptr, c, size) != hipSuccess) return false;
+        // The fill has to be over before the device writes.
+        return hipDeviceSynchronize() == hipSuccess;
+    }
+
+    bool read_back(std::vector<unsigned char> &out) const
+    {
+        out.resize(size);
+        if (map) { memcpy(out.data(), map, size); return true; }
+        if (hipDeviceSynchronize() != hipSuccess) return false;
+        return hipMemcpy(out.data(), gpu_ptr, size, hipMemcpyDeviceToHost) == hipSuccess;
+    }
+};
+
+// Submit one request and wait for it. The patchset documents that a spurious
+// -EAGAIN is possible, so that is reissued once.
+template <typename Prep>
+static int submit_and_wait(struct io_uring *ring, Prep prep)
+{
+    for (int attempt = 0; ; attempt++) {
+        struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
+        prep(sqe);
+        io_uring_submit(ring);
+
+        struct io_uring_cqe *cqe;
+        io_uring_wait_cqe(ring, &cqe);
+        int res = cqe->res;
+        io_uring_cqe_seen(ring, cqe);
+        if (res != -EAGAIN || attempt)
+            return res;
+        std::cout << "[~] EAGAIN — reissuing\n";
+    }
+}
+
+// One range of a vectored read: where it lands in the buffer.
+struct range {
+    size_t buf_off;
+    size_t len;
+};
+
+enum check { VERIFIED, MISMATCH, UNCHECKED };
+
+static const char *check_name(check c)
+{
+    return c == VERIFIED ? "verified" : c == MISMATCH ? "mismatch" : "unchecked";
+}
+
+// Compare the buffer with what the storage holds. `ranges` are in file order
+// from file offset 0; every byte outside them has to be `fill` still. On a
+// difference, say what the buffer does hold, which tells data that never
+// arrived from data that arrived somewhere else.
+static check verify(const char *what, const buffer &buf,
+                    const std::vector<unsigned char> &file,
+                    const std::vector<range> &ranges, unsigned char fill)
+{
+    if (!buf.can_check()) {
+        std::cout << "[~] " << what << ": no way to read this buffer back, "
+                     "not compared\n";
+        return UNCHECKED;
+    }
+    std::vector<unsigned char> got;
+    if (!buf.read_back(got)) {
+        std::cerr << "[-] " << what << ": reading the " << buf.kind
+                  << " buffer back failed\n";
+        return UNCHECKED;
+    }
+
+    std::vector<unsigned char> want(buf.size, fill);
+    size_t file_off = 0;
+    for (const range &r : ranges) {
+        memcpy(want.data() + r.buf_off, file.data() + file_off, r.len);
+        file_off += r.len;
+    }
+    if (got == want) {
+        std::cout << "[+] " << what << ": the " << buf.kind
+                  << " buffer matches the storage (" << file_off
+                  << " bytes compared)\n";
+        return VERIFIED;
+    }
+
+    size_t first = 0, changed = 0;
+    while (got[first] == want[first]) first++;
+    for (unsigned char c : got) changed += c != fill;
+    std::cerr << "[-] " << what << ": the " << buf.kind
+              << " buffer differs from the storage at buffer offset " << first
+              << ": got 0x" << std::hex << int(got[first]) << ", want 0x"
+              << int(want[first]) << std::dec << "\n";
+    if (!changed) {
+        std::cerr << "    the whole buffer still holds the fill pattern: "
+                     "nothing the device wrote is visible in it\n";
+    } else {
+        std::cerr << "    " << changed << " of " << buf.size
+                  << " bytes are not the fill pattern\n";
+        // Did the start of the file land somewhere else?
+        const size_t probe = 64;
+        for (size_t i = 0; i + probe <= buf.size; i += 512) {
+            if (!memcmp(got.data() + i, file.data(), probe)) {
+                std::cerr << "    the start of the storage is at buffer offset "
+                          << i << "\n";
+                break;
+            }
+        }
+    }
+    return MISMATCH;
+}
+
+// Returns 0 when every read completed and, where `strict`, compared equal.
+static int run_tests(struct io_uring *ring, int target_fd, const char *filename,
+                     const buffer &buf, bool strict)
+{
+    const size_t size = buf.size;
+
+    // What the storage holds, read the ordinary way, to compare against.
+    std::vector<unsigned char> file(size);
+    int plain_fd = open(filename, O_RDONLY);
+    if (plain_fd < 0 || pread(plain_fd, file.data(), size, 0) != ssize_t(size)) {
+        perror("read the storage target for comparison");
+        if (plain_fd >= 0) close(plain_fd);
         return 1;
     }
-    const char *filename = argv[1];
+    close(plain_fd);
+    bool all_zero = true;
+    for (unsigned char c : file)
+        if (c) { all_zero = false; break; }
+    if (all_zero)
+        std::cout << "[~] The storage target reads as zeros: the comparison "
+                     "cannot tell a read that landed in the wrong place\n";
+
+    const unsigned char fill = 0xA5;
+    int failed = 0;
+
+    // 1. A fixed read: the kernel drives NVMe DMA directly into the buffer.
+    //    The request must use the target_fd given at registration, and
+    //    addresses are offsets into the dma-buf.
+    if (!buf.fill(fill)) {
+        std::cerr << "[-] filling the " << buf.kind << " buffer failed\n";
+        return 1;
+    }
+    std::cout << "[+] Submitting fixed read into the " << buf.kind
+              << " buffer (slot 0)\n";
+    int res = submit_and_wait(ring, [&](struct io_uring_sqe *sqe) {
+        io_uring_prep_read_fixed(sqe, target_fd,
+                                 reinterpret_cast<void *>(buf.dmabuf_offset),
+                                 size, /*offset=*/0, /*buf_index=*/0);
+    });
+    if (res < 0) {
+        std::cerr << "[-] P2P read failed: " << strerror(-res) << "\n";
+        return 1;
+    }
+    if (size_t(res) != size) {
+        std::cerr << "[-] P2P read was short: " << res << " of " << size << "\n";
+        return 1;
+    }
+    std::cout << "[+] Success: " << res << " bytes read into the " << buf.kind
+              << " buffer\n";
+    check c = verify("fixed read", buf, file, {{0, size}}, fill);
+    std::cout << "RESULT " << buf.kind << " fixed-read io=ok data="
+              << check_name(c) << "\n";
+    failed |= c == MISMATCH;
+
+    // 2. A vectored fixed read: three ranges of the buffer, out of order and
+    //    with gaps, filled from consecutive file offsets. Each iovec's base
+    //    is an offset into the dma-buf, as for the fixed read.
+    const size_t MiB = 1024 * 1024;
+    const std::vector<range> ranges = {
+        {3 * MiB, 1 * MiB},
+        {0, MiB / 2},
+        {1 * MiB, 1 * MiB},
+    };
+    struct iovec iov[3];
+    size_t total = 0;
+    for (size_t i = 0; i < ranges.size(); i++) {
+        iov[i].iov_base = reinterpret_cast<void *>(buf.dmabuf_offset + ranges[i].buf_off);
+        iov[i].iov_len = ranges[i].len;
+        total += ranges[i].len;
+    }
+    if (!buf.fill(fill)) {
+        std::cerr << "[-] filling the " << buf.kind << " buffer failed\n";
+        return 1;
+    }
+    std::cout << "[+] Submitting vectored fixed read: " << ranges.size()
+              << " ranges, " << total << " bytes\n";
+    res = submit_and_wait(ring, [&](struct io_uring_sqe *sqe) {
+        io_uring_prep_readv_fixed(sqe, target_fd, iov, ranges.size(),
+                                  /*offset=*/0, /*flags=*/0, /*buf_index=*/0);
+    });
+    if (res == -EOPNOTSUPP) {
+        std::cerr << "[-] Vectored read is not supported: the kernel lacks "
+                     "vectored dma-buf registered buffers\n";
+        return 1;
+    }
+    if (res < 0) {
+        std::cerr << "[-] Vectored P2P read failed: " << strerror(-res) << "\n";
+        return 1;
+    }
+    if (size_t(res) != total) {
+        std::cerr << "[-] Vectored P2P read was short: " << res << " of "
+                  << total << "\n";
+        return 1;
+    }
+    std::cout << "[+] Vectored success: " << res << " bytes in "
+              << ranges.size() << " ranges read into the " << buf.kind
+              << " buffer\n";
+    c = verify("vectored read", buf, file, ranges, fill);
+    std::cout << "RESULT " << buf.kind << " vectored-read io=ok data="
+              << check_name(c) << "\n";
+    failed |= c == MISMATCH;
+
+    if (failed && !strict) {
+        std::cout << "[!] The reads completed but the data did not compare; "
+                     "not treated as a failure (--verify=report)\n";
+        return 0;
+    }
+    return failed;
+}
+
+int main(int argc, char *argv[])
+{
+    bool use_udmabuf = false;
+    bool strict = true;
+    const char *filename = nullptr;
+    for (int i = 1; i < argc; i++) {
+        std::string arg = argv[i];
+        if (arg == "--udmabuf") use_udmabuf = true;
+        else if (arg == "--verify=strict") strict = true;
+        else if (arg == "--verify=report") strict = false;
+        else if (!filename && arg[0] != '-') filename = argv[i];
+        else filename = nullptr, i = argc;
+    }
+    if (!filename) {
+        std::cerr << "Usage: " << argv[0]
+                  << " [--udmabuf] [--verify=strict|report] <nvme-device-or-file>\n"
+                  << "  The target must support O_DIRECT (e.g. /dev/nvme0n1); it is only read.\n"
+                  << "  --udmabuf        read into a system-memory dma-buf, not GPU VRAM:\n"
+                  << "                   checks the kernel's path with no GPU involved\n"
+                  << "  --verify=report  report a buffer that does not match the storage\n"
+                  << "                   without failing (default: strict)\n";
+        return 1;
+    }
     const size_t size = 4 * 1024 * 1024; // 4 MiB
 
     std::cout << "[+] Opening storage target with O_DIRECT: " << filename << "\n";
@@ -153,37 +434,54 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    // Try hipMalloc + hsa_amd_portable_export_dmabuf first (preferred path).
-    // Fall back to amdgpu_bo_alloc if HSA export is unavailable.
-    void *gpu_ptr = nullptr;
-    uint64_t dmabuf_offset = 0;
+    buffer buf;
+    buf.size = size;
     amdgpu_device_handle adev = nullptr;
     amdgpu_bo_handle bo = nullptr;
     int dmabuf_fd = -1;
 
-    std::cout << "[+] Allocating " << (size >> 20) << " MiB of GPU VRAM via hipMalloc\n";
-    dmabuf_fd = hip_alloc_dmabuf(size, &gpu_ptr, &dmabuf_offset);
-    if (dmabuf_fd >= 0) {
-        std::cout << "[+] Exported via hsa_amd_portable_export_dmabuf: fd="
-                  << dmabuf_fd << " offset=" << dmabuf_offset << "\n";
-    } else {
-        std::cout << "[~] hipMalloc path failed, falling back to amdgpu_bo_alloc\n";
-        dmabuf_fd = bo_alloc_dmabuf(size, &adev, &bo);
+    if (use_udmabuf) {
+        buf.kind = "udmabuf";
+        std::cout << "[+] Allocating " << (size >> 20) << " MiB of system memory as a udmabuf\n";
+        dmabuf_fd = udmabuf_alloc(size, &buf.map);
         if (dmabuf_fd < 0) {
-            std::cerr << "Both allocation paths failed.\n";
             close(target_fd);
             return 1;
         }
-        std::cout << "[+] Allocated via amdgpu_bo_alloc: fd=" << dmabuf_fd << "\n";
+    } else {
+        // Try hipMalloc + hsa_amd_portable_export_dmabuf first (preferred
+        // path). Fall back to amdgpu_bo_alloc if HSA export is unavailable.
+        buf.kind = "GPU";
+        std::cout << "[+] Allocating " << (size >> 20) << " MiB of GPU VRAM via hipMalloc\n";
+        dmabuf_fd = hip_alloc_dmabuf(size, &buf.gpu_ptr, &buf.dmabuf_offset);
+        if (dmabuf_fd >= 0) {
+            std::cout << "[+] Exported via hsa_amd_portable_export_dmabuf: fd="
+                      << dmabuf_fd << " offset=" << buf.dmabuf_offset << "\n";
+        } else {
+            std::cout << "[~] hipMalloc path failed, falling back to amdgpu_bo_alloc\n";
+            dmabuf_fd = bo_alloc_dmabuf(size, &adev, &bo);
+            if (dmabuf_fd < 0) {
+                std::cerr << "Both allocation paths failed.\n";
+                close(target_fd);
+                return 1;
+            }
+            std::cout << "[+] Allocated via amdgpu_bo_alloc: fd=" << dmabuf_fd << "\n";
+        }
     }
+
+    auto cleanup = [&]() {
+        close(dmabuf_fd);
+        if (bo) { amdgpu_bo_free(bo); amdgpu_device_deinitialize(adev); }
+        if (buf.gpu_ptr) (void)hipFree(buf.gpu_ptr);
+        if (buf.map) munmap(buf.map, size);
+        close(target_fd);
+    };
 
     std::cout << "[+] Initialising io_uring (256 entries)\n";
     struct io_uring ring;
     if (io_uring_queue_init(256, &ring, 0) < 0) {
         perror("io_uring_queue_init");
-        close(dmabuf_fd);
-        if (bo) { amdgpu_bo_free(bo); amdgpu_device_deinitialize(adev); } if (gpu_ptr) hipFree(gpu_ptr);
-        close(target_fd);
+        cleanup();
         return 1;
     }
 
@@ -192,9 +490,7 @@ int main(int argc, char *argv[])
     if (io_uring_register_buffers_sparse(&ring, 1) < 0) {
         perror("io_uring_register_buffers_sparse");
         io_uring_queue_exit(&ring);
-        close(dmabuf_fd);
-        if (bo) { amdgpu_bo_free(bo); amdgpu_device_deinitialize(adev); } if (gpu_ptr) hipFree(gpu_ptr);
-        close(target_fd);
+        cleanup();
         return 1;
     }
 
@@ -217,59 +513,22 @@ int main(int argc, char *argv[])
         .nr     = 1,
         .resv   = 0,
     };
-    // Always use the raw syscall — the system liburing's struct predates
-    // the flags field so io_uring_register_buffers_update_tag won't work.
-    int ret = -1;
-    if (ret < 0) {
-        // Fall back to raw syscall so we can pass the extended flags.
-        // nr_args for IORING_REGISTER_BUFFERS_UPDATE is sizeof(up), not the count.
-        // The count of entries is inside up.nr.
-        ret = syscall(__NR_io_uring_register, ring.ring_fd,
+    // The raw syscall: the system liburing's struct predates the flags field.
+    // nr_args for IORING_REGISTER_BUFFERS_UPDATE is sizeof(up); the count of
+    // entries is inside up.nr.
+    int ret = syscall(__NR_io_uring_register, ring.ring_fd,
                       IORING_REGISTER_BUFFERS_UPDATE, &up, sizeof(up));
-    }
     if (ret < 0) {
         perror("register dmabuf buffer");
         std::cerr << "Is the patched kernel running?\n";
         io_uring_queue_exit(&ring);
-        close(dmabuf_fd);
-        if (bo) { amdgpu_bo_free(bo); amdgpu_device_deinitialize(adev); } if (gpu_ptr) hipFree(gpu_ptr);
-        close(target_fd);
+        cleanup();
         return 1;
     }
 
-    // Issue a fixed read: kernel drives NVMe DMA directly into GPU VRAM.
-    // The request must use the same target_fd specified at registration time.
-    std::cout << "[+] Submitting fixed read into GPU VRAM (slot 0)\n";
-    struct io_uring_sqe *sqe = io_uring_get_sqe(&ring);
-    io_uring_prep_read_fixed(sqe, target_fd, nullptr, size, /*offset=*/0, /*buf_index=*/0);
-    io_uring_submit(&ring);
+    ret = run_tests(&ring, target_fd, filename, buf, strict);
 
-    struct io_uring_cqe *cqe;
-    io_uring_wait_cqe(&ring, &cqe);
-
-    if (cqe->res == -EAGAIN) {
-        // The patchset documents that spurious EAGAIN is possible; reissue.
-        std::cout << "[~] EAGAIN — reissuing\n";
-        io_uring_cqe_seen(&ring, cqe);
-        sqe = io_uring_get_sqe(&ring);
-        io_uring_prep_read_fixed(sqe, target_fd, nullptr, size, 0, 0);
-        io_uring_submit(&ring);
-        io_uring_wait_cqe(&ring, &cqe);
-    }
-
-    if (cqe->res < 0) {
-        std::cerr << "[-] P2P read failed: " << strerror(-cqe->res) << "\n";
-        ret = 1;
-    } else {
-        std::cout << "[+] Success: " << cqe->res
-                  << " bytes transferred directly into AMD VRAM\n";
-        ret = 0;
-    }
-
-    io_uring_cqe_seen(&ring, cqe);
     io_uring_queue_exit(&ring);
-    close(dmabuf_fd);
-    if (bo) { amdgpu_bo_free(bo); amdgpu_device_deinitialize(adev); } if (gpu_ptr) hipFree(gpu_ptr);
-    close(target_fd);
+    cleanup();
     return ret;
 }

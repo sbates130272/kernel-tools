@@ -147,3 +147,73 @@ drivers (`DRM_NOVA`, `NOVA_CORE`, `AMCC_QT2025_PHY`) are not built. `.github/wor
 runs it and, on a manual run with `publish=true`, publishes the tar file as
 the release `golden-kernel-7.2.6-dmabuf-<rev>`. qemu-minimal pins that
 file's URL and sha256 in `ansible/playbooks/vm-rocm-golden.yml`.
+
+## Vectored I/O (patches 0021 to 0023)
+
+Three patches written here, not backported; mainline 7.4 returns
+`-EOPNOTSUPP` for the vectored fixed opcodes on a dma-buf buffer.
+
+| Patch | What it does |
+| --- | --- |
+| 0021 | `ITER_DMABUF_MAP` can cover several ranges of the map. The pointer to the current range shares storage with `nr_segs`, so the iterator does not grow |
+| 0022 | The block layer issues one bio per range, and a raw block device sends a multi-range iterator down its multi-bio path. The iomap loop needed no change |
+| 0023 | `IORING_OP_READV_FIXED` and `IORING_OP_WRITEV_FIXED` accept a dma-buf registered buffer: each iovec is a range of it, `iov_base` being the offset into the buffer |
+
+Each range is its own request, so one vectored call is several NVMe commands
+on consecutive sectors. On a raw block device a vectored request always
+completes from io-wq, because the block layer does not issue a multi-bio
+request without blocking.
+
+`userspace/amdgpu-dmabuf-io/test_p2p_io` reads three out-of-order ranges with
+gaps and compares the GPU buffer with the storage, on the raw namespace and on
+XFS; the `golden-kernel` workflow runs it. All 23 patches apply to `v7.2.6`
+with `git apply --index`.
+
+NVMe over Fabrics is separate and not built into this kernel: see
+`patches/dmabuf-nvme-rdma`.
+
+## Names, versions and published kernels
+
+`SERIES` in this directory names the series (`dmabuf`) and gives it a
+version, which goes up whenever a patch is added, removed or changed:
+
+| Series version | What it is |
+| --- | --- |
+| 1 | the 20-patch backport, with the block guard, iomap and XFS support |
+| 2 | adds vectored I/O (0021 to 0023) |
+
+The version is part of the kernel release, so `uname -r` says what a kernel
+can do, and every name is built from the same parts:
+
+| | Form | Example |
+| --- | --- | --- |
+| kernel release | `<base>-<series><version>` | `7.2.6-dmabuf2` |
+| name (release tag, tar file) | `linux-<release>-<build>` | `linux-7.2.6-dmabuf2-b1` |
+| package version | `<release>.<build>` | `7.2.6-dmabuf2.b1` |
+| registry tag | `<release>-<build>` | `7.2.6-dmabuf2-b1` |
+
+`<build>` is `b<N>` for a release, counting rebuilds of the same sources. A
+development build is `dev.i<hash of the inputs>` and is never published.
+
+A release is published twice, and neither copy is ever replaced:
+
+- as an OCI artifact in
+  `docker.io/sbates130272/batesste-ci-images-linux-golden-kernel`, pushed by
+  `scripts/publish-golden-kernel.sh`. Its layers are the two packages, the
+  config, the config diff and this series as a tar file.
+- as a GitHub release with the same files, for a URL and a sha256.
+
+What a published kernel is can be read without pulling it:
+
+```bash
+REF=docker.io/sbates130272/batesste-ci-images-linux-golden-kernel:7.2.6-dmabuf2-b1
+oras manifest fetch "$REF"          # base, series, patch count, config, compiler
+oras manifest fetch-config "$REF"   # kernel-build.json: every patch and its sha256
+oras discover "$REF"                # the VM test's record
+oras pull "$REF"                    # the packages, the config and the patches
+```
+
+The first release, `golden-kernel-7.2.6-dmabuf-1`, predates this scheme. It
+is series version 1 and reports `7.2.6-dmabuf`; the same kernel is also
+published as `linux-7.2.6-dmabuf1-b1`.
+

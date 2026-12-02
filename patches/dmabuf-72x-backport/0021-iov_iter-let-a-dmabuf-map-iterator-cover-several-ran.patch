@@ -1,0 +1,294 @@
+From 14b2bc4d4226693c8963c34c2666406f9ed675b7 Mon Sep 17 00:00:00 2001
+From: Stephen Bates <sbates@raithlin.com>
+Date: Tue, 1 Dec 2026 19:03:33 -0600
+Subject: [PATCH 21/23] iov_iter: let a dmabuf map iterator cover several
+ ranges
+
+ITER_DMABUF_MAP describes one contiguous range of a dma-buf map: an
+offset and a count. Vectored I/O on a dma-buf registered buffer needs
+several ranges, each iovec naming one.
+
+Add an optional array of ranges to the iterator. The pointer to the
+range the iterator is in shares storage with nr_segs, so it is saved
+and restored with the rest of the state and the iterator does not
+grow. iov_offset stays what it was, the offset into the map of the next
+byte, so a single-range iterator is unchanged and has a NULL range
+pointer.
+
+A consumer takes one contiguous range at a time:
+iov_iter_dmabuf_cur() returns the current offset and how many bytes
+follow it without a gap, and iov_iter_single_seg_count() reports the
+same length. Advancing, reverting and the alignment check walk the
+ranges. A range that has been consumed is only left once more data is
+known to follow, so the iterator never looks past the last range.
+---
+ include/linux/uio.h |  28 +++++++++
+ lib/iov_iter.c      | 145 ++++++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 169 insertions(+), 4 deletions(-)
+
+diff --git a/include/linux/uio.h b/include/linux/uio.h
+index 638c1116e..bb5fac7e0 100644
+--- a/include/linux/uio.h
++++ b/include/linux/uio.h
+@@ -36,6 +36,15 @@ enum iter_type {
+ #define ITER_SOURCE	1	// == WRITE
+ #define ITER_DEST	0	// == READ
+ 
++/*
++ * A contiguous range of a dma-buf map, see iov_iter_dmabuf_map_vec(). It is
++ * laid out like struct iovec so an array of iovecs can be converted in place.
++ */
++struct iov_dmabuf_seg {
++	size_t offset;
++	size_t len;
++};
++
+ struct iov_iter_state {
+ 	size_t iov_offset;
+ 	size_t count;
+@@ -82,6 +91,11 @@ struct iov_iter {
+ 		unsigned long nr_segs;
+ 		u8 folioq_slot;
+ 		loff_t xarray_start;
++		/*
++		 * ITER_DMABUF_MAP: the range the iterator is in, or NULL if it
++		 * covers a single range. Saved and restored through nr_segs.
++		 */
++		const struct iov_dmabuf_seg *dmabuf_seg;
+ 	};
+ };
+ 
+@@ -195,6 +209,16 @@ void iov_iter_revert(struct iov_iter *i, size_t bytes);
+ size_t fault_in_iov_iter_readable(const struct iov_iter *i, size_t bytes);
+ size_t fault_in_iov_iter_writeable(const struct iov_iter *i, size_t bytes);
+ size_t iov_iter_single_seg_count(const struct iov_iter *i);
++
++/*
++ * True if a dma-buf map iterator still has more than one range to go, in
++ * which case it takes more than one bio.
++ */
++static inline bool iov_iter_is_dmabuf_vec(const struct iov_iter *i)
++{
++	return iov_iter_is_dmabuf_map(i) &&
++		iov_iter_single_seg_count(i) != i->count;
++}
+ size_t copy_page_to_iter(struct page *page, size_t offset, size_t bytes,
+ 			 struct iov_iter *i);
+ size_t copy_page_from_iter(struct page *page, size_t offset, size_t bytes,
+@@ -311,6 +335,10 @@ void iov_iter_xarray(struct iov_iter *i, unsigned int direction, struct xarray *
+ void iov_iter_dmabuf_map(struct iov_iter *i, unsigned int direction,
+ 			struct dma_buf_io_map *map,
+ 			loff_t off, size_t count);
++void iov_iter_dmabuf_map_vec(struct iov_iter *i, unsigned int direction,
++			struct dma_buf_io_map *map,
++			const struct iov_dmabuf_seg *segs, size_t count);
++size_t iov_iter_dmabuf_cur(const struct iov_iter *i, size_t *len);
+ ssize_t iov_iter_get_pages2(struct iov_iter *i, struct page **pages,
+ 			size_t maxsize, unsigned maxpages, size_t *start);
+ ssize_t iov_iter_get_pages_alloc2(struct iov_iter *i, struct page ***pages,
+diff --git a/lib/iov_iter.c b/lib/iov_iter.c
+index 4eddeaf1a..6b16685ea 100644
+--- a/lib/iov_iter.c
++++ b/lib/iov_iter.c
+@@ -571,12 +571,86 @@ static void iov_iter_folioq_advance(struct iov_iter *i, size_t size)
+ 	i->folioq = folioq;
+ }
+ 
++/**
++ * iov_iter_dmabuf_cur - Current position of a dma-buf map iterator
++ * @i: The iterator, which must be ITER_DMABUF_MAP
++ * @len: Set to the number of contiguous bytes available at that position
++ *
++ * Return: the offset into the dma-buf map of the next byte to transfer.
++ */
++size_t iov_iter_dmabuf_cur(const struct iov_iter *i, size_t *len)
++{
++	const struct iov_dmabuf_seg *seg = i->dmabuf_seg;
++	size_t off = i->iov_offset;
++
++	if (!seg || !i->count) {
++		*len = i->count;
++		return off;
++	}
++	/* a consumed range is only left once more data is known to follow */
++	if (off == seg->offset + seg->len) {
++		seg++;
++		off = seg->offset;
++	}
++	*len = min(i->count, seg->offset + seg->len - off);
++	return off;
++}
++EXPORT_SYMBOL_GPL(iov_iter_dmabuf_cur);
++
++static void iov_iter_dmabuf_advance(struct iov_iter *i, size_t size)
++{
++	const struct iov_dmabuf_seg *seg = i->dmabuf_seg;
++	size_t off = i->iov_offset;
++
++	i->count -= size;
++	if (!seg) {
++		i->iov_offset += size;
++		return;
++	}
++	while (size) {
++		size_t n = seg->offset + seg->len - off;
++
++		if (!n) {
++			seg++;
++			off = seg->offset;
++			continue;
++		}
++		n = min(n, size);
++		off += n;
++		size -= n;
++	}
++	i->dmabuf_seg = seg;
++	i->iov_offset = off;
++}
++
++static void iov_iter_dmabuf_revert(struct iov_iter *i, size_t unroll)
++{
++	const struct iov_dmabuf_seg *seg = i->dmabuf_seg;
++	size_t off = i->iov_offset;
++
++	while (unroll) {
++		size_t n = off - seg->offset;
++
++		if (!n) {
++			seg--;
++			off = seg->offset + seg->len;
++			continue;
++		}
++		n = min(n, unroll);
++		off -= n;
++		unroll -= n;
++	}
++	i->dmabuf_seg = seg;
++	i->iov_offset = off;
++}
++
+ void iov_iter_advance(struct iov_iter *i, size_t size)
+ {
+ 	if (unlikely(i->count < size))
+ 		size = i->count;
+-	if (likely(iter_is_ubuf(i)) || unlikely(iov_iter_is_xarray(i)) ||
+-	    unlikely(iov_iter_is_dmabuf_map(i))) {
++	if (unlikely(iov_iter_is_dmabuf_map(i))) {
++		iov_iter_dmabuf_advance(i, size);
++	} else if (likely(iter_is_ubuf(i)) || unlikely(iov_iter_is_xarray(i))) {
+ 		i->iov_offset += size;
+ 		i->count -= size;
+ 	} else if (likely(iter_is_iovec(i) || iov_iter_is_kvec(i))) {
+@@ -627,6 +701,10 @@ void iov_iter_revert(struct iov_iter *i, size_t unroll)
+ 	i->count += unroll;
+ 	if (unlikely(iov_iter_is_discard(i)))
+ 		return;
++	if (iov_iter_is_dmabuf_map(i) && i->dmabuf_seg) {
++		iov_iter_dmabuf_revert(i, unroll);
++		return;
++	}
+ 	if (unroll <= i->iov_offset) {
+ 		i->iov_offset -= unroll;
+ 		return;
+@@ -674,6 +752,12 @@ EXPORT_SYMBOL(iov_iter_revert);
+  */
+ size_t iov_iter_single_seg_count(const struct iov_iter *i)
+ {
++	if (unlikely(iov_iter_is_dmabuf_map(i))) {
++		size_t len;
++
++		iov_iter_dmabuf_cur(i, &len);
++		return len;
++	}
+ 	if (i->nr_segs > 1) {
+ 		if (likely(iter_is_iovec(i) || iov_iter_is_kvec(i)))
+ 			return min(i->count, iter_iov(i)->iov_len - i->iov_offset);
+@@ -791,6 +875,27 @@ void iov_iter_dmabuf_map(struct iov_iter *i, unsigned int direction,
+ 	};
+ }
+ 
++/**
++ * iov_iter_dmabuf_map_vec - Initialise a dma-buf map iterator over ranges
++ * @i: The iterator to initialise.
++ * @direction: The direction of the transfer.
++ * @map: The dma-buf map, may be set later.
++ * @segs: The ranges of the map to transfer, in order. None may be empty.
++ * @count: The total size of the ranges, which must not be zero.
++ *
++ * @segs has to stay around for as long as the iterator is in use. A
++ * consumer sees one contiguous range at a time, see iov_iter_dmabuf_cur().
++ */
++void iov_iter_dmabuf_map_vec(struct iov_iter *i, unsigned int direction,
++			     struct dma_buf_io_map *map,
++			     const struct iov_dmabuf_seg *segs, size_t count)
++{
++	BUILD_BUG_ON(sizeof(struct iov_dmabuf_seg) != sizeof(struct iovec));
++
++	iov_iter_dmabuf_map(i, direction, map, segs->offset, count);
++	i->dmabuf_seg = segs;
++}
++
+ /**
+  * iov_iter_discard - Initialise an I/O iterator that discards data
+  * @i: The iterator to initialise.
+@@ -855,6 +960,30 @@ static unsigned long iov_iter_alignment_bvec(const struct iov_iter *i)
+ 	return res;
+ }
+ 
++static unsigned long iov_iter_alignment_dmabuf(const struct iov_iter *i)
++{
++	const struct iov_dmabuf_seg *seg = i->dmabuf_seg;
++	size_t off = i->iov_offset;
++	size_t size = i->count;
++	unsigned long res = 0;
++
++	if (!seg)
++		return off | size;
++
++	while (size) {
++		size_t n = seg->offset + seg->len - off;
++
++		if (n) {
++			n = min(n, size);
++			res |= off | n;
++			size -= n;
++		}
++		if (size)
++			off = (++seg)->offset;
++	}
++	return res;
++}
++
+ unsigned long iov_iter_alignment(const struct iov_iter *i)
+ {
+ 	if (likely(iter_is_ubuf(i))) {
+@@ -871,8 +1000,11 @@ unsigned long iov_iter_alignment(const struct iov_iter *i)
+ 	if (iov_iter_is_bvec(i))
+ 		return iov_iter_alignment_bvec(i);
+ 
++	if (iov_iter_is_dmabuf_map(i))
++		return iov_iter_alignment_dmabuf(i);
++
+ 	/* With both xarray and folioq types, we're dealing with whole folios. */
+-	if (iov_iter_is_folioq(i) || iov_iter_is_dmabuf_map(i))
++	if (iov_iter_is_folioq(i))
+ 		return i->iov_offset | i->count;
+ 	if (iov_iter_is_xarray(i))
+ 		return (i->xarray_start + i->iov_offset) | i->count;
+@@ -1490,7 +1622,12 @@ void iov_iter_restore(struct iov_iter *i, struct iov_iter_state *state)
+ 		return;
+ 	i->iov_offset = state->iov_offset;
+ 	i->count = state->count;
+-	if (iter_is_ubuf(i) || iov_iter_is_dmabuf_map(i))
++	if (iov_iter_is_dmabuf_map(i)) {
++		/* the range pointer shares its storage with nr_segs */
++		i->nr_segs = state->nr_segs;
++		return;
++	}
++	if (iter_is_ubuf(i))
+ 		return;
+ 	/*
+ 	 * For the *vec iters, nr_segs + iov is constant - if we increment
+-- 
+2.53.0
+

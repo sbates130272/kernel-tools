@@ -1,0 +1,7 @@
+# The patch series this directory holds, and its version. The version is
+# part of the kernel release (uname -r) and of every artifact name; bump it
+# whenever a patch is added, removed or changed.
+#   1  the 20-patch backport of the io_uring dma-buf series, with iomap/XFS
+#   2  adds vectored I/O (0021 to 0023)
+name=dmabuf
+version=2
