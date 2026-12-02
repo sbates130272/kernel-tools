@@ -40,8 +40,7 @@ installation, and DMA-BUF P2P testing.
 uv tool install ktool
 
 # Build a kernel deb/rpm package from a remote branch
-ktool build-kernel --remote https://github.com/anuj7781/linux-kernel \\
-    --branch anuj/fs-dmabuf-rfc-v11-desc-v2
+ktool build-kernel --branch anuj/fs-dmabuf-rfc-v11-desc-v2 --remote https://github.com/anuj7781/linux-kernel
 
 # Cross-compile for ARM64
 ktool build-cross --arch arm64 --config .config

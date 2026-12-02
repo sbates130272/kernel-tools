@@ -11,9 +11,19 @@ name: docker-fast-build-amdgpu-test
 
 on:
   workflow_dispatch:
+  # A change to the build itself is tested before it merges.
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'ktool/ktool/fast_build_amdgpu.py'
+      - 'ktool/ktool/stage_amdgpu.py'
+      - 'docker/Dockerfile.amdgpu-dkms'
+      - 'docker/amdgpu-dkms.hcl'
+      - '.github/workflows/docker-fast-build-amdgpu-test.yml'
   schedule:
-    # Nightly — same rationale as fast-build-amdgpu-test: requires full DKMS
-    # compat infrastructure not available in PR CI.
+    # Nightly, as a canary: the amdgpu refs and the runner image move
+    # without a change in this repository.
     - cron: '17 3 * * *'
 
 jobs:
