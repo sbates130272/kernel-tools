@@ -147,3 +147,28 @@ drivers (`DRM_NOVA`, `NOVA_CORE`, `AMCC_QT2025_PHY`) are not built. `.github/wor
 runs it and, on a manual run with `publish=true`, publishes the tar file as
 the release `golden-kernel-7.2.6-dmabuf-<rev>`. qemu-minimal pins that
 file's URL and sha256 in `ansible/playbooks/vm-rocm-golden.yml`.
+
+## Vectored I/O (patches 0021 to 0023)
+
+Three patches written here, not backported; mainline 7.4 returns
+`-EOPNOTSUPP` for the vectored fixed opcodes on a dma-buf buffer.
+
+| Patch | What it does |
+| --- | --- |
+| 0021 | `ITER_DMABUF_MAP` can cover several ranges of the map. The pointer to the current range shares storage with `nr_segs`, so the iterator does not grow |
+| 0022 | The block layer issues one bio per range, and a raw block device sends a multi-range iterator down its multi-bio path. The iomap loop needed no change |
+| 0023 | `IORING_OP_READV_FIXED` and `IORING_OP_WRITEV_FIXED` accept a dma-buf registered buffer: each iovec is a range of it, `iov_base` being the offset into the buffer |
+
+Each range is its own request, so one vectored call is several NVMe commands
+on consecutive sectors. On a raw block device a vectored request always
+completes from io-wq, because the block layer does not issue a multi-bio
+request without blocking.
+
+`userspace/amdgpu-dmabuf-io/test_p2p_io` reads three out-of-order ranges with
+gaps and compares the GPU buffer with the storage, on the raw namespace and on
+XFS; the `golden-kernel` workflow runs it. All 23 patches apply to `v7.2.6`
+with `git apply --index`.
+
+NVMe over Fabrics is separate and not built into this kernel: see
+`patches/dmabuf-nvme-rdma`.
+

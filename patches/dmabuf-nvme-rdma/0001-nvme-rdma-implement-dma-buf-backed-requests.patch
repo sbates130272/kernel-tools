@@ -1,0 +1,448 @@
+From 1fa8d4058618ef8a40aa76efd28063c87a84e484 Mon Sep 17 00:00:00 2001
+From: Stephen Bates <sbates@raithlin.com>
+Date: Tue, 1 Dec 2026 19:07:43 -0600
+Subject: [RFC PATCH] nvme-rdma: implement dma-buf backed requests
+
+RFC, compile tested only.
+
+Let a dma-buf registered buffer be used for I/O to an NVMe over
+Fabrics namespace on the RDMA transport, so the target reads and
+writes the buffer's memory, a GPU's for one, through the host's RNIC
+with no copy on the host.
+
+The buffer is attached to the RDMA device's DMA device with
+allow_peer2peer and mapped once per map, as nvme-pci does. A request
+names a byte range of that mapping. It is described with one
+scatterlist entry per run of contiguous DMA addresses, carrying only
+the DMA address and length, and registered with a fast registration
+MR. The inline and single-rkey paths are not used: one needs the data
+on the CPU, the other an rkey that outlives the command.
+
+The existing limits fit: a dma-buf request is one bio, the block layer
+splits it by max_segments and the map's smallest segment, and the MR
+pool is sized one page above max_fr_pages for an unaligned start.
+
+Known gaps, which is why this is not in the series the golden kernel
+builds:
+
+- Not run. It needs a host and a target on an RDMA link, and whether a
+  given RNIC's map_mr_sg accepts a scatterlist with no pages is
+  untested.
+- The buffer is mapped for the RDMA device the controller had when the
+  buffer was registered. A request on a queue that has since moved to
+  another device fails with -EIO; nothing re-attaches, and reading
+  ctrl->device is not serialised against a reconnect.
+- An exporter that moves the buffer waits for the I/O on the map, and
+  over a fabric that wait is bounded only by the NVMe timeout.
+- The attach uses ib_device->dma_device directly, which upper layer
+  protocols are not meant to touch. A helper in the RDMA core should
+  own that.
+- The namespace has to be reached through its per-controller node:
+  the multipath head has no init_dma_buf_io_ctx.
+---
+ drivers/nvme/host/rdma.c | 336 ++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 334 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/nvme/host/rdma.c b/drivers/nvme/host/rdma.c
+index 6909e3542..4258714f5 100644
+--- a/drivers/nvme/host/rdma.c
++++ b/drivers/nvme/host/rdma.c
+@@ -19,6 +19,8 @@
+ #include <linux/scatterlist.h>
+ #include <linux/nvme.h>
+ #include <linux/unaligned.h>
++#include <linux/dma-buf-io.h>
++#include <linux/dma-resv.h>
+ 
+ #include <rdma/ib_verbs.h>
+ #include <rdma/rdma_cm.h>
+@@ -119,6 +121,11 @@ struct nvme_rdma_ctrl {
+ 
+ 	u32			max_fr_pages;
+ 
++	/* dma-buf I/O contexts registered against this controller */
++	struct list_head	dmabufs;
++	struct mutex		dmabuf_lock;
++	bool			dmabufs_dead;
++
+ 	struct sockaddr_storage addr;
+ 	struct sockaddr_storage src_addr;
+ 
+@@ -1225,8 +1232,10 @@ static void nvme_rdma_dma_unmap_req(struct ib_device *ibdev, struct request *rq)
+ 				      NVME_INLINE_METADATA_SG_CNT);
+ 	}
+ 
+-	ib_dma_unmap_sg(ibdev, req->data_sgl.sg_table.sgl, req->data_sgl.nents,
+-			rq_dma_dir(rq));
++	/* the importer mapped a dma-buf request's memory, once, not this path */
++	if (!blk_mq_rq_is_dmabuf(rq))
++		ib_dma_unmap_sg(ibdev, req->data_sgl.sg_table.sgl,
++				req->data_sgl.nents, rq_dma_dir(rq));
+ 	sg_free_table_chained(&req->data_sgl.sg_table, NVME_INLINE_SG_CNT);
+ }
+ 
+@@ -1524,6 +1533,316 @@ static int nvme_rdma_dma_map_req(struct ib_device *ibdev, struct request *rq,
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_DMA_SHARED_BUFFER
++/*
++ * dma-buf backed requests.
++ *
++ * The buffer is attached to the RDMA device and mapped once per map, not per
++ * request. A request names a byte range of that mapping; it is described to
++ * the device with the DMA addresses the mapping already has and registered
++ * with a fast registration MR, so the target reads or writes the dma-buf's
++ * memory directly. The inline and single-rkey paths are never used: both
++ * would need the data, or an rkey that outlives the command.
++ */
++struct nvme_rdma_dmabuf_ctx {
++	struct dma_buf_attachment	*attach;
++	struct dma_buf_io_ctx		*base;
++	struct nvme_rdma_ctrl		*ctrl;
++	/* the device the buffer is mapped for; holds a reference */
++	struct nvme_rdma_device		*dev;
++	struct list_head		list;
++};
++
++struct nvme_rdma_dmabuf_map {
++	struct dma_buf_io_map		base;
++	struct sg_table			*sgt;
++	unsigned int			nr_entries;
++	/* one DMA address per 4K of the buffer, as the MR page size is 4K */
++	dma_addr_t			dma_list[] __counted_by(nr_entries);
++};
++
++static void nvme_rdma_dmabuf_invalidate_mappings(struct dma_buf_attachment *attach)
++{
++	dma_buf_io_invalidate_mappings(attach->importer_priv);
++}
++
++static const struct dma_buf_attach_ops nvme_rdma_dmabuf_importer_ops = {
++	.invalidate_mappings	= nvme_rdma_dmabuf_invalidate_mappings,
++	.allow_peer2peer	= true,
++};
++
++static struct dma_buf_io_map *nvme_rdma_dma_buf_io_map(struct dma_buf_io_ctx *ctx)
++{
++	unsigned int nr_entries = ctx->dmabuf->size / SZ_4K;
++	struct nvme_rdma_dmabuf_ctx *dctx = ctx->dev_priv;
++	struct nvme_rdma_dmabuf_map *map;
++	struct scatterlist *sg;
++	struct sg_table *sgt;
++	unsigned long i = 0;
++	int tmp, ret;
++
++	dma_resv_assert_held(ctx->dmabuf->resv);
++
++	if (ctx->dmabuf->size % SZ_4K)
++		return ERR_PTR(-EINVAL);
++
++	map = kvmalloc_flex(*map, dma_list, nr_entries);
++	if (!map)
++		return ERR_PTR(-ENOMEM);
++	map->nr_entries = nr_entries;
++
++	sgt = dma_buf_map_attachment(dctx->attach, ctx->dir);
++	if (IS_ERR(sgt)) {
++		ret = PTR_ERR(sgt);
++		sgt = NULL;
++		goto err;
++	}
++
++	for_each_sgtable_dma_sg(sgt, sg, tmp) {
++		dma_addr_t dma_addr = sg_dma_address(sg);
++		unsigned long sg_len = sg_dma_len(sg);
++
++		/* an MR is whole pages but for its first and last */
++		if ((sg_len % SZ_4K) || (dma_addr % SZ_4K)) {
++			ret = -EINVAL;
++			goto err;
++		}
++		while (sg_len) {
++			if (i >= nr_entries) {
++				ret = -EINVAL;
++				goto err;
++			}
++			map->dma_list[i++] = dma_addr;
++			dma_addr += SZ_4K;
++			sg_len -= SZ_4K;
++		}
++	}
++	if (i != nr_entries) {
++		ret = -EINVAL;
++		goto err;
++	}
++
++	ret = dma_buf_io_init_map(ctx, &map->base, sgt);
++	if (ret)
++		goto err;
++	map->sgt = sgt;
++	return &map->base;
++err:
++	if (sgt)
++		dma_buf_unmap_attachment(dctx->attach, sgt, ctx->dir);
++	kvfree(map);
++	return ERR_PTR(ret);
++}
++
++static void nvme_rdma_dma_buf_io_unmap(struct dma_buf_io_ctx *ctx,
++		struct dma_buf_io_map *map_base)
++{
++	struct nvme_rdma_dmabuf_ctx *dctx = ctx->dev_priv;
++	struct nvme_rdma_dmabuf_map *map =
++		container_of(map_base, struct nvme_rdma_dmabuf_map, base);
++
++	dma_resv_assert_held(ctx->dmabuf->resv);
++
++	dma_buf_unmap_attachment(dctx->attach, map->sgt, ctx->dir);
++	kvfree(map);
++}
++
++static void nvme_rdma_dma_buf_io_release(struct dma_buf_io_ctx *ctx)
++{
++	struct nvme_rdma_dmabuf_ctx *dctx = ctx->dev_priv;
++	struct nvme_rdma_ctrl *ctrl = dctx->ctrl;
++
++	mutex_lock(&ctrl->dmabuf_lock);
++	if (!list_empty(&dctx->list)) {
++		dma_buf_detach(ctx->dmabuf, dctx->attach);
++		list_del_init(&dctx->list);
++	}
++	mutex_unlock(&ctrl->dmabuf_lock);
++
++	nvme_rdma_dev_put(dctx->dev);
++	nvme_put_ctrl(&ctrl->ctrl);
++	kfree(dctx);
++}
++
++static const struct dma_buf_io_ops nvme_rdma_dma_buf_io_ops = {
++	.map		= nvme_rdma_dma_buf_io_map,
++	.unmap		= nvme_rdma_dma_buf_io_unmap,
++	.release	= nvme_rdma_dma_buf_io_release,
++};
++
++/*
++ * The controller is going away: stop new maps, wait out the I/O on the
++ * existing ones and detach from the buffers. The contexts themselves stay
++ * until their owners release them.
++ */
++static void nvme_rdma_remove_dmabufs(struct nvme_rdma_ctrl *ctrl)
++{
++	struct nvme_rdma_dmabuf_ctx *dctx, *tmp;
++
++	mutex_lock(&ctrl->dmabuf_lock);
++	ctrl->dmabufs_dead = true;
++	list_for_each_entry_safe(dctx, tmp, &ctrl->dmabufs, list) {
++		dma_buf_io_detach(dctx->base);
++		dma_buf_detach(dctx->base->dmabuf, dctx->attach);
++		list_del_init(&dctx->list);
++	}
++	mutex_unlock(&ctrl->dmabuf_lock);
++}
++
++static int nvme_rdma_init_dma_buf_io_ctx(struct nvme_ctrl *nctrl,
++		struct dma_buf_io_ctx *ctx)
++{
++	struct nvme_rdma_ctrl *ctrl = to_rdma_ctrl(nctrl);
++	struct nvme_rdma_dmabuf_ctx *dctx;
++	struct dma_buf_attachment *attach;
++	struct nvme_rdma_device *dev;
++	int ret = 0;
++
++	mutex_lock(&ctrl->dmabuf_lock);
++	/*
++	 * ctrl->device is only stable while the controller is connected. A
++	 * reconnect that races with this is not excluded yet.
++	 */
++	dev = ctrl->device;
++	if (ctrl->dmabufs_dead || !dev ||
++	    nvme_ctrl_state(nctrl) != NVME_CTRL_LIVE) {
++		ret = -ENODEV;
++		goto out;
++	}
++	/* a software device has no DMA device to map the buffer for */
++	if (ib_uses_virt_dma(dev->dev)) {
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
++
++	dctx = kzalloc_obj(*dctx);
++	if (!dctx) {
++		ret = -ENOMEM;
++		goto out;
++	}
++
++	attach = dma_buf_dynamic_attach(ctx->dmabuf, dev->dev->dma_device,
++					&nvme_rdma_dmabuf_importer_ops, ctx);
++	if (IS_ERR(attach)) {
++		ret = PTR_ERR(attach);
++		kfree(dctx);
++		goto out;
++	}
++
++	if (!nvme_rdma_dev_get(dev)) {
++		dma_buf_detach(ctx->dmabuf, attach);
++		kfree(dctx);
++		ret = -ENODEV;
++		goto out;
++	}
++	nvme_get_ctrl(nctrl);
++	dctx->attach = attach;
++	dctx->base = ctx;
++	dctx->ctrl = ctrl;
++	dctx->dev = dev;
++	list_add(&dctx->list, &ctrl->dmabufs);
++	ctx->dev_priv = dctx;
++	ctx->dev_ops = &nvme_rdma_dma_buf_io_ops;
++out:
++	mutex_unlock(&ctrl->dmabuf_lock);
++	return ret;
++}
++
++/*
++ * Describe the request's range of the dma-buf to the device: one scatterlist
++ * entry per run of contiguous DMA addresses. Only the DMA address and length
++ * are set, which is all ib_map_mr_sg() reads.
++ */
++static int nvme_rdma_map_dmabuf(struct nvme_rdma_queue *queue,
++		struct request *rq, struct nvme_command *c)
++{
++	struct nvme_rdma_request *req = blk_mq_rq_to_pdu(rq);
++	struct nvme_rdma_dmabuf_map *map =
++		container_of(rq->bio->bi_dmabuf_map,
++			     struct nvme_rdma_dmabuf_map, base);
++	struct nvme_rdma_dmabuf_ctx *dctx = map->base.ctx->dev_priv;
++	unsigned int start = rq->bio->bi_iter.bi_bvec_done;
++	unsigned int bytes = blk_rq_payload_bytes(rq);
++	unsigned int idx, off, left, nents, pass;
++	struct scatterlist *sg = NULL;
++	dma_addr_t prev_end = 0;
++	int ret;
++
++	/*
++	 * The mapping is for one device. A queue that reconnected through
++	 * another one cannot use these addresses.
++	 */
++	if (dctx->dev != queue->device)
++		return -EIO;
++	if (req->use_sig_mr)
++		return -EOPNOTSUPP;
++	if ((u64)start + bytes > (u64)map->nr_entries * SZ_4K)
++		return -EFAULT;
++
++	/* pass 0 counts the runs, pass 1 fills them in */
++	for (pass = 0; pass < 2; pass++) {
++		idx = start / SZ_4K;
++		off = start % SZ_4K;
++		left = bytes;
++		nents = 0;
++
++		if (pass) {
++			req->data_sgl.sg_table.sgl =
++				(struct scatterlist *)(req + 1);
++			ret = sg_alloc_table_chained(&req->data_sgl.sg_table,
++					req->data_sgl.nents, req->data_sgl.sg_table.sgl,
++					NVME_INLINE_SG_CNT);
++			if (ret)
++				return -ENOMEM;
++			sg = req->data_sgl.sg_table.sgl;
++		}
++
++		while (left) {
++			dma_addr_t addr = map->dma_list[idx] + off;
++			unsigned int len = min(left, SZ_4K - off);
++
++			if (nents && addr == prev_end) {
++				if (pass) {
++					sg->length += len;
++					sg_dma_len(sg) = sg->length;
++				}
++			} else {
++				if (pass) {
++					if (nents)
++						sg = sg_next(sg);
++					sg_dma_address(sg) = addr;
++					sg->length = len;
++					sg_dma_len(sg) = len;
++				}
++				nents++;
++			}
++			prev_end = addr + len;
++			left -= len;
++			off = 0;
++			idx++;
++		}
++		if (!pass)
++			req->data_sgl.nents = nents;
++	}
++
++	ret = nvme_rdma_map_sg_fr(queue, req, c, req->data_sgl.nents);
++	if (unlikely(ret))
++		sg_free_table_chained(&req->data_sgl.sg_table,
++				      NVME_INLINE_SG_CNT);
++	return ret;
++}
++#else
++static inline void nvme_rdma_remove_dmabufs(struct nvme_rdma_ctrl *ctrl)
++{
++}
++
++static inline int nvme_rdma_map_dmabuf(struct nvme_rdma_queue *queue,
++		struct request *rq, struct nvme_command *c)
++{
++	return -EOPNOTSUPP;
++}
++#endif /* CONFIG_DMA_SHARED_BUFFER */
++
+ static int nvme_rdma_map_data(struct nvme_rdma_queue *queue,
+ 		struct request *rq, struct nvme_command *c)
+ {
+@@ -1541,6 +1860,9 @@ static int nvme_rdma_map_data(struct nvme_rdma_queue *queue,
+ 	if (!blk_rq_nr_phys_segments(rq))
+ 		return nvme_rdma_set_sg_null(c);
+ 
++	if (blk_mq_rq_is_dmabuf(rq))
++		return nvme_rdma_map_dmabuf(queue, rq, c);
++
+ 	ret = nvme_rdma_dma_map_req(ibdev, rq, &count, &pi_count);
+ 	if (unlikely(ret))
+ 		return ret;
+@@ -2163,6 +2485,8 @@ static void nvme_rdma_shutdown_ctrl(struct nvme_rdma_ctrl *ctrl, bool shutdown)
+ static void nvme_rdma_delete_ctrl(struct nvme_ctrl *ctrl)
+ {
+ 	nvme_rdma_shutdown_ctrl(to_rdma_ctrl(ctrl), true);
++	/* after the shutdown, so the I/O on the maps has been failed */
++	nvme_rdma_remove_dmabufs(to_rdma_ctrl(ctrl));
+ }
+ 
+ static void nvme_rdma_reset_ctrl_work(struct work_struct *work)
+@@ -2209,6 +2533,9 @@ static const struct nvme_ctrl_ops nvme_rdma_ctrl_ops = {
+ 	.free_ctrl		= nvme_rdma_free_ctrl,
+ 	.submit_async_event	= nvme_rdma_submit_async_event,
+ 	.delete_ctrl		= nvme_rdma_delete_ctrl,
++#ifdef CONFIG_DMA_SHARED_BUFFER
++	.init_dma_buf_io_ctx	= nvme_rdma_init_dma_buf_io_ctx,
++#endif
+ 	.get_address		= nvmf_get_address,
+ 	.stop_ctrl		= nvme_rdma_stop_ctrl,
+ 	.get_virt_boundary	= nvme_get_virt_boundary,
+@@ -2255,6 +2582,8 @@ static struct nvme_rdma_ctrl *nvme_rdma_alloc_ctrl(struct device *dev,
+ 		return ERR_PTR(-ENOMEM);
+ 	ctrl->ctrl.opts = opts;
+ 	INIT_LIST_HEAD(&ctrl->list);
++	INIT_LIST_HEAD(&ctrl->dmabufs);
++	mutex_init(&ctrl->dmabuf_lock);
+ 
+ 	if (!(opts->mask & NVMF_OPT_TRSVCID)) {
+ 		opts->trsvcid =
+@@ -2443,3 +2772,6 @@ module_exit(nvme_rdma_cleanup_module);
+ MODULE_DESCRIPTION("NVMe host RDMA transport driver");
+ MODULE_LICENSE("GPL v2");
+ MODULE_ALIAS("nvme-rdma");
++#ifdef CONFIG_DMA_SHARED_BUFFER
++MODULE_IMPORT_NS("DMA_BUF");
++#endif
+-- 
+2.53.0
+

@@ -1,0 +1,262 @@
+From 685b2afe700e5fba649b589e687d38acb420dd17 Mon Sep 17 00:00:00 2001
+From: Stephen Bates <sbates@raithlin.com>
+Date: Tue, 1 Dec 2026 19:03:33 -0600
+Subject: [PATCH 23/23] io_uring/rw: support READV_FIXED and WRITEV_FIXED on
+ dmabuf buffers
+
+The vectored fixed opcodes returned -EOPNOTSUPP for a dma-buf
+registered buffer. Import the iovec array as ranges of the dma-buf
+instead: iov_base is an offset into the buffer, as the address of a
+plain fixed read or write is, and the ranges are checked against the
+buffer and converted in place into the iterator's segments. One range
+takes the existing single-range iterator.
+
+The two opcodes get their own issue handlers. They import the buffer
+and take the dma-buf map before io_read() and io_write(), and drop the
+map again unless the request was queued, as the non-vectored fixed
+handlers do: the map must be retaken on every issue.
+
+io_attach_dmabuf_map() now looks at REQ_F_DMABUF before it looks at
+CONFIG_DMA_SHARED_BUFFER. The vectored handlers call it for every
+buffer type, and a kernel without dma-buf support must not fail those.
+
+On a raw block device a vectored request always completes from io-wq:
+it takes more than one bio, and the block layer does not issue a
+multi-bio request with IOCB_NOWAIT.
+---
+ io_uring/dma-buf.c | 53 ++++++++++++++++++++++++++++++++++++++++++++++
+ io_uring/dma-buf.h | 17 +++++++++++++--
+ io_uring/opdef.c   |  4 ++--
+ io_uring/rsrc.c    |  4 +++-
+ io_uring/rw.c      | 52 +++++++++++++++++++++++++++++++++++++++++++--
+ io_uring/rw.h      |  2 ++
+ 6 files changed, 125 insertions(+), 7 deletions(-)
+
+diff --git a/io_uring/dma-buf.c b/io_uring/dma-buf.c
+index 604680342..efbd0ec0c 100644
+--- a/io_uring/dma-buf.c
++++ b/io_uring/dma-buf.c
+@@ -64,3 +64,56 @@ int __io_register_dmabuf(struct io_ring_ctx *ctx,
+ 	return ret;
+ }
+ 
++/*
++ * Vectored I/O on a dma-buf: each iovec is a range of the buffer, iov_base
++ * being the offset into it as it is for a plain fixed read or write. The
++ * ranges become the iterator's segments, converted in place: the iovec array
++ * lives as long as the request does.
++ */
++int __io_import_dmabuf_vec(struct io_kiocb *req, int ddir,
++			   struct iov_iter *iter, struct io_mapped_ubuf *imu,
++			   struct iovec *iov, unsigned nr_iovs)
++{
++	struct iov_dmabuf_seg *segs = (struct iov_dmabuf_seg *)iov;
++	struct io_buf_dma *bd = imu->priv;
++	size_t total = 0;
++	unsigned i;
++
++	BUILD_BUG_ON(sizeof(*segs) != sizeof(*iov));
++
++	if (req->file != bd->target_file)
++		return -EBADF;
++
++	for (i = 0; i < nr_iovs; i++) {
++		u64 start = (u64)(uintptr_t)iov[i].iov_base;
++		u64 len = iov[i].iov_len;
++		u64 end;
++
++		if (unlikely(!len))
++			return -EFAULT;
++		if (unlikely(check_add_overflow(start, len, &end)))
++			return -EFAULT;
++		if (unlikely(start < imu->ubuf || end > imu->ubuf + imu->len))
++			return -EFAULT;
++		if (unlikely(check_add_overflow(total, (size_t)len, &total)))
++			return -EOVERFLOW;
++	}
++	if (total > MAX_RW_COUNT)
++		return -EINVAL;
++
++	for (i = 0; i < nr_iovs; i++) {
++		size_t offset = (u64)(uintptr_t)iov[i].iov_base - imu->ubuf;
++		size_t len = iov[i].iov_len;
++
++		segs[i].offset = offset;
++		segs[i].len = len;
++	}
++
++	req->flags |= REQ_F_DMABUF;
++	if (nr_iovs <= 1)
++		iov_iter_dmabuf_map(iter, ddir, NULL,
++				    nr_iovs ? segs[0].offset : 0, total);
++	else
++		iov_iter_dmabuf_map_vec(iter, ddir, NULL, segs, total);
++	return 0;
++}
+diff --git a/io_uring/dma-buf.h b/io_uring/dma-buf.h
+index a876a9e5e..6dfbed48e 100644
+--- a/io_uring/dma-buf.h
++++ b/io_uring/dma-buf.h
+@@ -15,6 +15,9 @@ struct io_buf_dma {
+ int __io_register_dmabuf(struct io_ring_ctx *ctx,
+ 			struct io_uring_regbuf_desc *desc,
+ 			struct io_mapped_ubuf *imu);
++int __io_import_dmabuf_vec(struct io_kiocb *req, int ddir,
++			struct iov_iter *iter, struct io_mapped_ubuf *imu,
++			struct iovec *iov, unsigned nr_iovs);
+ 
+ static inline void io_detach_dmabuf_map(struct io_kiocb *req)
+ {
+@@ -34,10 +37,10 @@ static inline int io_attach_dmabuf_map(struct io_kiocb *req,
+ 	struct dma_buf_io_map *map;
+ 	struct io_buf_dma *bd;
+ 
+-	if (!IS_ENABLED(CONFIG_DMA_SHARED_BUFFER))
+-		return -EOPNOTSUPP;
+ 	if (!(req->flags & REQ_F_DMABUF))
+ 		return 0;
++	if (!IS_ENABLED(CONFIG_DMA_SHARED_BUFFER))
++		return -EOPNOTSUPP;
+ 
+ 	bd = req->buf_node->buf->priv;
+ 	map = dma_buf_io_get_map(bd->ctx, nowait);
+@@ -64,6 +67,16 @@ static inline int io_import_dmabuf_map(struct io_kiocb *req,
+ 	return 0;
+ }
+ 
++static inline int io_import_dmabuf_vec(struct io_kiocb *req, int ddir,
++				struct iov_iter *iter,
++				struct io_mapped_ubuf *imu,
++				struct iovec *iov, unsigned nr_iovs)
++{
++	if (!IS_ENABLED(CONFIG_DMA_SHARED_BUFFER))
++		return -EOPNOTSUPP;
++	return __io_import_dmabuf_vec(req, ddir, iter, imu, iov, nr_iovs);
++}
++
+ static inline int io_register_dmabuf(struct io_ring_ctx *ctx,
+ 			struct io_uring_regbuf_desc *desc,
+ 			struct io_mapped_ubuf *imu)
+diff --git a/io_uring/opdef.c b/io_uring/opdef.c
+index cf3aa2242..0f0317930 100644
+--- a/io_uring/opdef.c
++++ b/io_uring/opdef.c
+@@ -554,7 +554,7 @@ const struct io_issue_def io_issue_defs[] = {
+ 		.vectored		= 1,
+ 		.async_size		= sizeof(struct io_async_rw),
+ 		.prep			= io_prep_readv_fixed,
+-		.issue			= io_read,
++		.issue			= io_readv_fixed,
+ 	},
+ 	[IORING_OP_WRITEV_FIXED] = {
+ 		.needs_file		= 1,
+@@ -568,7 +568,7 @@ const struct io_issue_def io_issue_defs[] = {
+ 		.vectored		= 1,
+ 		.async_size		= sizeof(struct io_async_rw),
+ 		.prep			= io_prep_writev_fixed,
+-		.issue			= io_write,
++		.issue			= io_writev_fixed,
+ 	},
+ 	[IORING_OP_PIPE] = {
+ 		.prep			= io_pipe_prep,
+diff --git a/io_uring/rsrc.c b/io_uring/rsrc.c
+index 1efb92eb7..2c7392acf 100644
+--- a/io_uring/rsrc.c
++++ b/io_uring/rsrc.c
+@@ -1728,7 +1728,9 @@ int __io_import_reg_vec(int ddir, struct iov_iter *iter,
+ 	iov = vec->iovec + iovec_off;
+ 
+ 	if (imu->flags & IO_REGBUF_F_DMABUF) {
+-		return -EOPNOTSUPP;
++		if (!(import_flags & IO_REGBUF_IMPORT_ALLOW_DMABUF))
++			return -EOPNOTSUPP;
++		return io_import_dmabuf_vec(req, ddir, iter, imu, iov, nr_iovs);
+ 	} else if (imu->flags & IO_REGBUF_F_KBUF) {
+ 		int ret = io_kern_bvec_size(iov, nr_iovs, imu, &nr_segs);
+ 
+diff --git a/io_uring/rw.c b/io_uring/rw.c
+index 94b05afb4..672cde759 100644
+--- a/io_uring/rw.c
++++ b/io_uring/rw.c
+@@ -410,8 +410,9 @@ static int io_rw_import_reg_vec(struct io_kiocb *req,
+ 	unsigned uvec_segs = rw->len;
+ 	int ret;
+ 
+-	ret = io_import_reg_vec(ddir, &io->iter, req, &io->vec,
+-				uvec_segs, issue_flags);
++	ret = __io_import_reg_vec(ddir, &io->iter, req, &io->vec,
++				  uvec_segs, issue_flags,
++				  IO_REGBUF_IMPORT_ALLOW_DMABUF);
+ 	if (unlikely(ret))
+ 		return ret;
+ 	iov_iter_save_state(&io->iter, &io->iter_state);
+@@ -1265,6 +1266,53 @@ int io_write_fixed(struct io_kiocb *req, unsigned int issue_flags)
+ 
+ }
+ 
++/*
++ * The vectored fixed opcodes import their buffer at issue. Do it here rather
++ * than in __io_read() and __io_write() so that the dma-buf map, which is
++ * dropped whenever the request is not queued, is taken again on every issue.
++ */
++static int io_init_rw_fixed_vec(struct io_kiocb *req, unsigned int issue_flags,
++				int ddir)
++{
++	struct io_async_rw *io = req->async_data;
++	int ret;
++
++	if (req->flags & REQ_F_IMPORT_BUFFER) {
++		ret = io_rw_import_reg_vec(req, io, ddir, issue_flags);
++		if (unlikely(ret))
++			return ret;
++	}
++	return io_attach_dmabuf_map(req, &io->iter, issue_flags);
++}
++
++int io_readv_fixed(struct io_kiocb *req, unsigned int issue_flags)
++{
++	int ret;
++
++	ret = io_init_rw_fixed_vec(req, issue_flags, ITER_DEST);
++	if (unlikely(ret))
++		return ret;
++
++	ret = io_read(req, issue_flags);
++	if (ret != -EIOCBQUEUED)
++		io_detach_dmabuf_map(req);
++	return ret;
++}
++
++int io_writev_fixed(struct io_kiocb *req, unsigned int issue_flags)
++{
++	int ret;
++
++	ret = io_init_rw_fixed_vec(req, issue_flags, ITER_SOURCE);
++	if (unlikely(ret))
++		return ret;
++
++	ret = io_write(req, issue_flags);
++	if (ret != -EIOCBQUEUED)
++		io_detach_dmabuf_map(req);
++	return ret;
++}
++
+ void io_rw_fail(struct io_kiocb *req)
+ {
+ 	int res;
+diff --git a/io_uring/rw.h b/io_uring/rw.h
+index 9bd7fbf70..ae807a869 100644
+--- a/io_uring/rw.h
++++ b/io_uring/rw.h
+@@ -44,6 +44,8 @@ int io_read(struct io_kiocb *req, unsigned int issue_flags);
+ int io_write(struct io_kiocb *req, unsigned int issue_flags);
+ int io_read_fixed(struct io_kiocb *req, unsigned int issue_flags);
+ int io_write_fixed(struct io_kiocb *req, unsigned int issue_flags);
++int io_readv_fixed(struct io_kiocb *req, unsigned int issue_flags);
++int io_writev_fixed(struct io_kiocb *req, unsigned int issue_flags);
+ void io_readv_writev_cleanup(struct io_kiocb *req);
+ void io_rw_fail(struct io_kiocb *req);
+ void io_req_rw_complete(struct io_tw_req tw_req, io_tw_token_t tw);
+-- 
+2.53.0
+

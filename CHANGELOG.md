@@ -12,6 +12,15 @@ All notable changes to this project will be documented in this file.
   headers packages as the release `golden-kernel-7.2.6-dmabuf-<rev>` for the
   qemu-minimal golden guest image.
 
+- **Vectored dma-buf I/O** — patches 0021 to 0023 of
+  `patches/dmabuf-72x-backport` let `IORING_OP_READV_FIXED` and
+  `IORING_OP_WRITEV_FIXED` use a dma-buf registered buffer, one bio per
+  range, on a raw NVMe namespace and on XFS. `test_p2p_io` now compares the
+  GPU buffer with the storage and does a vectored read of three ranges.
+- **`patches/dmabuf-nvme-rdma`** — an RFC patch giving `nvme-rdma` dma-buf
+  backed requests, for I/O between an NVMe-oF target and GPU memory. Compile
+  tested only, and not part of the kernel the `golden-kernel` workflow builds.
+
 ### Changed
 
 - **VM-based P2P tests** — moved from `dmabuf-vm-test.yml` to a `vm-test` job

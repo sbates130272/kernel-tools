@@ -11,7 +11,8 @@ anything.  Against that guest it:
      start again on the new kernel;
   3. loads amdgpu with the image's amdgpu-probe;
   4. builds userspace/amdgpu-dmabuf-io in the guest and reads from the raw
-     NVMe namespace and from an XFS file into GPU memory.
+     NVMe namespace and from an XFS file into GPU memory, with a fixed and a
+     vectored read, comparing what arrived with the storage.
 
 The guest is reached through the SSH config qemu-tool-action exports
 (QEMU_TOOL_SSH_CONFIG), or through `qemu-tool ssh` when --vm names it.
@@ -273,18 +274,22 @@ def _stage_p2p_tests(args: argparse.Namespace, guest: Guest) -> None:
           echo "$dev is in use, not a scratch device"; exit 1
         fi
 
+        # Random data, so the test's comparison shows where a read landed.
         echo "=== raw NVMe: $dev ==="
+        sudo dd if=/dev/urandom of="$dev" bs=1M count=4 oflag=direct status=none
         sudo ./test_p2p_io "$dev" 2>&1 | tee p2p-raw.log
-        grep -q 'Success' p2p-raw.log
+        grep -q 'Success: ' p2p-raw.log
+        grep -q 'Vectored success: ' p2p-raw.log
 
         echo "=== XFS file ==="
         sudo modprobe xfs
         sudo mkfs.xfs -q -f "$dev"
         sudo mkdir -p /mnt/nvme
         sudo mount "$dev" /mnt/nvme
-        sudo dd if=/dev/zero of=/mnt/nvme/test.bin bs=4M count=1 status=none
+        sudo dd if=/dev/urandom of=/mnt/nvme/test.bin bs=1M count=4 conv=fsync status=none
         sudo ./test_p2p_io /mnt/nvme/test.bin 2>&1 | tee p2p-xfs.log
-        grep -q 'Success' p2p-xfs.log
+        grep -q 'Success: ' p2p-xfs.log
+        grep -q 'Vectored success: ' p2p-xfs.log
         sudo umount /mnt/nvme
         echo "both tests passed on $(uname -r)"
     """))

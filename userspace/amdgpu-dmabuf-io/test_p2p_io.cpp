@@ -1,4 +1,6 @@
 #include <iostream>
+#include <vector>
+#include <sys/uio.h>
 #include <cstring>
 #include <fcntl.h>
 #include <unistd.h>
@@ -136,6 +138,160 @@ static int bo_alloc_dmabuf(size_t size,
     return static_cast<int>(shared_handle);
 }
 
+// Submit one request and wait for it. The patchset documents that a spurious
+// -EAGAIN is possible, so that is reissued once.
+template <typename Prep>
+static int submit_and_wait(struct io_uring *ring, Prep prep)
+{
+    for (int attempt = 0; ; attempt++) {
+        struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
+        prep(sqe);
+        io_uring_submit(ring);
+
+        struct io_uring_cqe *cqe;
+        io_uring_wait_cqe(ring, &cqe);
+        int res = cqe->res;
+        io_uring_cqe_seen(ring, cqe);
+        if (res != -EAGAIN || attempt)
+            return res;
+        std::cout << "[~] EAGAIN — reissuing\n";
+    }
+}
+
+// One range of a vectored read: where it lands in the GPU buffer.
+struct range {
+    size_t buf_off;
+    size_t len;
+};
+
+// Copy the GPU buffer back and compare it with what the file holds. `ranges`
+// are in file order from file offset 0; every byte outside them has to be
+// `fill` still. Returns false and says where on the first difference.
+static bool verify(const char *what, void *gpu_ptr, size_t size,
+                   const std::vector<unsigned char> &file,
+                   const std::vector<range> &ranges, unsigned char fill)
+{
+    std::vector<unsigned char> got(size);
+    hipError_t herr = hipMemcpy(got.data(), gpu_ptr, size, hipMemcpyDeviceToHost);
+    if (herr != hipSuccess) {
+        std::cerr << "[-] " << what << ": hipMemcpy from the GPU failed: "
+                  << hipGetErrorString(herr) << "\n";
+        return false;
+    }
+
+    std::vector<unsigned char> want(size, fill);
+    size_t file_off = 0;
+    for (const range &r : ranges) {
+        memcpy(want.data() + r.buf_off, file.data() + file_off, r.len);
+        file_off += r.len;
+    }
+    for (size_t i = 0; i < size; i++) {
+        if (got[i] != want[i]) {
+            std::cerr << "[-] " << what << ": GPU buffer differs from the file at "
+                      << "buffer offset " << i << ": got 0x" << std::hex
+                      << int(got[i]) << ", want 0x" << int(want[i]) << std::dec << "\n";
+            return false;
+        }
+    }
+    std::cout << "[+] " << what << ": GPU buffer matches the file ("
+              << file_off << " bytes checked against the source)\n";
+    return true;
+}
+
+static int run_tests(struct io_uring *ring, int target_fd, const char *filename,
+                     void *gpu_ptr, uint64_t dmabuf_offset, size_t size)
+{
+    // What the storage holds, read the ordinary way, to compare against.
+    std::vector<unsigned char> file(size);
+    int plain_fd = open(filename, O_RDONLY);
+    if (plain_fd < 0 || pread(plain_fd, file.data(), size, 0) != ssize_t(size)) {
+        perror("read the storage target for comparison");
+        if (plain_fd >= 0) close(plain_fd);
+        return 1;
+    }
+    close(plain_fd);
+    bool all_zero = true;
+    for (unsigned char c : file)
+        if (c) { all_zero = false; break; }
+    if (all_zero)
+        std::cout << "[~] The storage target reads as zeros: the comparison "
+                     "cannot tell a read that landed in the wrong place\n";
+
+    const unsigned char fill = 0xA5;
+
+    // 1. A fixed read: the kernel drives NVMe DMA directly into GPU VRAM. The
+    //    request must use the target_fd given at registration, and addresses
+    //    are offsets into the dma-buf.
+    if (hipMemset(gpu_ptr, fill, size) != hipSuccess) {
+        std::cerr << "[-] hipMemset failed\n";
+        return 1;
+    }
+    std::cout << "[+] Submitting fixed read into GPU VRAM (slot 0)\n";
+    int res = submit_and_wait(ring, [&](struct io_uring_sqe *sqe) {
+        io_uring_prep_read_fixed(sqe, target_fd,
+                                 reinterpret_cast<void *>(dmabuf_offset), size,
+                                 /*offset=*/0, /*buf_index=*/0);
+    });
+    if (res < 0) {
+        std::cerr << "[-] P2P read failed: " << strerror(-res) << "\n";
+        return 1;
+    }
+    if (size_t(res) != size) {
+        std::cerr << "[-] P2P read was short: " << res << " of " << size << "\n";
+        return 1;
+    }
+    if (!verify("fixed read", gpu_ptr, size, file, {{0, size}}, fill))
+        return 1;
+    std::cout << "[+] Success: " << res
+              << " bytes transferred directly into AMD VRAM\n";
+
+    // 2. A vectored fixed read: three ranges of the buffer, out of order and
+    //    with gaps, filled from consecutive file offsets. Each iovec's base
+    //    is an offset into the dma-buf, as for the fixed read.
+    const size_t MiB = 1024 * 1024;
+    const std::vector<range> ranges = {
+        {3 * MiB, 1 * MiB},
+        {0, MiB / 2},
+        {1 * MiB, 1 * MiB},
+    };
+    struct iovec iov[3];
+    size_t total = 0;
+    for (size_t i = 0; i < ranges.size(); i++) {
+        iov[i].iov_base = reinterpret_cast<void *>(dmabuf_offset + ranges[i].buf_off);
+        iov[i].iov_len = ranges[i].len;
+        total += ranges[i].len;
+    }
+    if (hipMemset(gpu_ptr, fill, size) != hipSuccess) {
+        std::cerr << "[-] hipMemset failed\n";
+        return 1;
+    }
+    std::cout << "[+] Submitting vectored fixed read: " << ranges.size()
+              << " ranges, " << total << " bytes\n";
+    res = submit_and_wait(ring, [&](struct io_uring_sqe *sqe) {
+        io_uring_prep_readv_fixed(sqe, target_fd, iov, ranges.size(),
+                                  /*offset=*/0, /*flags=*/0, /*buf_index=*/0);
+    });
+    if (res == -EOPNOTSUPP) {
+        std::cerr << "[-] Vectored read is not supported: the kernel lacks "
+                     "vectored dma-buf registered buffers\n";
+        return 1;
+    }
+    if (res < 0) {
+        std::cerr << "[-] Vectored P2P read failed: " << strerror(-res) << "\n";
+        return 1;
+    }
+    if (size_t(res) != total) {
+        std::cerr << "[-] Vectored P2P read was short: " << res << " of "
+                  << total << "\n";
+        return 1;
+    }
+    if (!verify("vectored read", gpu_ptr, size, file, ranges, fill))
+        return 1;
+    std::cout << "[+] Vectored success: " << res << " bytes in "
+              << ranges.size() << " ranges transferred directly into AMD VRAM\n";
+    return 0;
+}
+
 int main(int argc, char *argv[])
 {
     if (argc < 2) {
@@ -237,36 +393,8 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    // Issue a fixed read: kernel drives NVMe DMA directly into GPU VRAM.
-    // The request must use the same target_fd specified at registration time.
-    std::cout << "[+] Submitting fixed read into GPU VRAM (slot 0)\n";
-    struct io_uring_sqe *sqe = io_uring_get_sqe(&ring);
-    io_uring_prep_read_fixed(sqe, target_fd, nullptr, size, /*offset=*/0, /*buf_index=*/0);
-    io_uring_submit(&ring);
+    ret = run_tests(&ring, target_fd, filename, gpu_ptr, dmabuf_offset, size);
 
-    struct io_uring_cqe *cqe;
-    io_uring_wait_cqe(&ring, &cqe);
-
-    if (cqe->res == -EAGAIN) {
-        // The patchset documents that spurious EAGAIN is possible; reissue.
-        std::cout << "[~] EAGAIN — reissuing\n";
-        io_uring_cqe_seen(&ring, cqe);
-        sqe = io_uring_get_sqe(&ring);
-        io_uring_prep_read_fixed(sqe, target_fd, nullptr, size, 0, 0);
-        io_uring_submit(&ring);
-        io_uring_wait_cqe(&ring, &cqe);
-    }
-
-    if (cqe->res < 0) {
-        std::cerr << "[-] P2P read failed: " << strerror(-cqe->res) << "\n";
-        ret = 1;
-    } else {
-        std::cout << "[+] Success: " << cqe->res
-                  << " bytes transferred directly into AMD VRAM\n";
-        ret = 0;
-    }
-
-    io_uring_cqe_seen(&ring, cqe);
     io_uring_queue_exit(&ring);
     close(dmabuf_fd);
     if (bo) { amdgpu_bo_free(bo); amdgpu_device_deinitialize(adev); } if (gpu_ptr) hipFree(gpu_ptr);
