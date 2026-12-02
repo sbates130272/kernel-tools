@@ -172,3 +172,48 @@ with `git apply --index`.
 NVMe over Fabrics is separate and not built into this kernel: see
 `patches/dmabuf-nvme-rdma`.
 
+## Names, versions and published kernels
+
+`SERIES` in this directory names the series (`dmabuf`) and gives it a
+version, which goes up whenever a patch is added, removed or changed:
+
+| Series version | What it is |
+| --- | --- |
+| 1 | the 20-patch backport, with the block guard, iomap and XFS support |
+| 2 | adds vectored I/O (0021 to 0023) |
+
+The version is part of the kernel release, so `uname -r` says what a kernel
+can do, and every name is built from the same parts:
+
+| | Form | Example |
+| --- | --- | --- |
+| kernel release | `<base>-<series><version>` | `7.2.6-dmabuf2` |
+| name (release tag, tar file) | `linux-<release>-<build>` | `linux-7.2.6-dmabuf2-b1` |
+| package version | `<release>.<build>` | `7.2.6-dmabuf2.b1` |
+| registry tag | `<release>-<build>` | `7.2.6-dmabuf2-b1` |
+
+`<build>` is `b<N>` for a release, counting rebuilds of the same sources. A
+development build is `dev.i<hash of the inputs>` and is never published.
+
+A release is published twice, and neither copy is ever replaced:
+
+- as an OCI artifact in
+  `docker.io/sbates130272/batesste-ci-images-linux-golden-kernel`, pushed by
+  `scripts/publish-golden-kernel.sh`. Its layers are the two packages, the
+  config, the config diff and this series as a tar file.
+- as a GitHub release with the same files, for a URL and a sha256.
+
+What a published kernel is can be read without pulling it:
+
+```bash
+REF=docker.io/sbates130272/batesste-ci-images-linux-golden-kernel:7.2.6-dmabuf2-b1
+oras manifest fetch "$REF"          # base, series, patch count, config, compiler
+oras manifest fetch-config "$REF"   # kernel-build.json: every patch and its sha256
+oras discover "$REF"                # the VM test's record
+oras pull "$REF"                    # the packages, the config and the patches
+```
+
+The first release, `golden-kernel-7.2.6-dmabuf-1`, predates this scheme. It
+is series version 1 and reports `7.2.6-dmabuf`; the same kernel is also
+published as `linux-7.2.6-dmabuf1-b1`.
+
