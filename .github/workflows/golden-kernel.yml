@@ -516,7 +516,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir old out patches
+          # Not "patches": that is a directory of this repository.
+          mkdir old out old-series
           gh release download "$OLD" --dir old \
             --pattern '*.tar' --pattern '*.tar.sha256'
           (cd old && sha256sum -c ./*.tar.sha256)
@@ -527,8 +528,8 @@ jobs:
           # The series as it was at the old release's tag.
           commit=$(git rev-parse "$OLD^{commit}")
           git archive "$commit" patches/dmabuf-72x-backport |
-            tar -x -C patches --strip-components=2
-          (cd patches && tar -czf "../out/$NAME-patches.tar.gz" --sort=name \
+            tar -x -C old-series --strip-components=2
+          (cd old-series && tar -czf "../out/$NAME-patches.tar.gz" --sort=name \
             --owner=0 --group=0 --mtime=@0 [0-9]*.patch)
 
           # linux-<base>-<series><version>-<build>
@@ -541,7 +542,7 @@ jobs:
           created=$(gh release view "$OLD" --json publishedAt --jq .publishedAt)
           cp out/kernel-build.json old-kernel-build.json
           python3 scripts/golden-kernel-record.py upgrade old-kernel-build.json \
-            "$NAME" "$build" "$series" "$version" patches "$commit" "$created" \
+            "$NAME" "$build" "$series" "$version" old-series "$commit" "$created" \
             > out/kernel-build.json
           echo "commit=$commit" >> "$GITHUB_ENV"
           cat out/kernel-build.json
