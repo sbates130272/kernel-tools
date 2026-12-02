@@ -370,3 +370,8 @@ rdma
 vfio
 namespace
 quickstart
+Dependabot
+amdkcl
+dirs
+modpost
+parseable

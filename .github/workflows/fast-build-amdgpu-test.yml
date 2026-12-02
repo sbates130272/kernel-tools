@@ -11,11 +11,17 @@ name: fast-build-amdgpu-test
 
 on:
   workflow_dispatch:
+  # A change to the build itself is tested before it merges.
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'ktool/ktool/fast_build_amdgpu.py'
+      - 'ktool/ktool/stage_amdgpu.py'
+      - '.github/workflows/fast-build-amdgpu-test.yml'
   schedule:
-    # Nightly at 03:47 UTC — the staged source needs a full DKMS pre_build
-    # compat pass to build cleanly against arbitrary kernel versions, which
-    # the fast-build path (DKMS bypass) cannot replicate in PR CI.  Run as a
-    # nightly canary rather than a PR gate.
+    # Nightly at 03:47 UTC, as a canary: the amdgpu ref and the runner
+    # image move without a change in this repository.
     - cron: '47 3 * * *'
 
 jobs:

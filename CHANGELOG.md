@@ -36,6 +36,17 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **`ktool fast-build-amdgpu`** — run the amdgpu source's own
+  `amd/dkms/pre-build.sh` again before building, as the bash script did. The
+  port to Python had replaced it with a partial copy, so the compat layer's
+  symbols were not renamed and modpost rejected `amdkcl` (`'dma_resv_init'
+  exported twice`); both nightly fast-build workflows had failed since. The
+  copy and preparation of the source are also skipped when nothing changed,
+  and `--patch-dirs` is honoured with `--build-src`.
+- **`ktool/pyproject.toml`** — no backslash in the embedded README. The TOML
+  parser Dependabot uses rejected it (`pyproject.toml not parseable`), which
+  failed the dependency graph update.
+
 - **`ktool build-ernic-bundle`** — the rdma-core base commit comes from
   `rdma_core_pin` in `ernic-pins.yml`, or from the rocm-ernic patches README,
   whose heading the parser used to miss. It no longer falls back to `HEAD`,
