@@ -406,6 +406,10 @@ GitHub repository to fetch from (default:
 .RB [ \-\-boot\-timeout
 .IR SECONDS ]
 .RB [ \-\-no\-apt ]
+.RB [ \-\-gpu\-verify
+.IR MODE ]
+.RB [ \-\-results
+.IR FILE ]
 .RB [ \-\-skip\-tests ]
 .PP
 Runs the DMA-BUF P2P tests in a guest that is already up: one booted by
@@ -460,6 +464,19 @@ How long the guest has to come back on the new kernel (default: 900).
 .TP
 .B \-\-no\-apt
 Do not install the test's build dependencies in the guest.
+.TP
+.BI \-\-gpu\-verify " MODE"
+What a GPU buffer that does not match the storage means:
+.I strict
+fails the run (default),
+.I report
+records it and carries on.
+The reads into a system\-memory dma\-buf are always strict.
+.TP
+.BI \-\-results " FILE"
+Write the outcome of every read to
+.I FILE
+as JSON.
 .TP
 .B \-\-skip\-tests
 Stop once the kernel is running and amdgpu is loaded.

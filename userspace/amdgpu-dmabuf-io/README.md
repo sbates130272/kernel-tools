@@ -54,6 +54,18 @@ Put something other than zeros on the target first, or the comparison cannot
 tell a read that landed in the wrong place; the program says so when the
 target reads as zeros.
 
+Two options:
+
+- `--udmabuf` reads into a system-memory dma-buf (`/dev/udmabuf`) instead of
+  GPU VRAM and compares through a CPU mapping. No GPU is involved, so this
+  checks the kernel's path on its own.
+- `--verify=report` reports a buffer that does not match the storage, with
+  what the buffer does hold, without failing. The default is `strict`.
+
+Each read ends with a line such as
+`RESULT GPU vectored-read io=ok data=verified`, which `ktool dmabuf-test`
+collects.
+
 ## Notes
 
 - `IORING_REGISTER_BUFFERS_DMABUF` (hardcoded as 32) must match the value in

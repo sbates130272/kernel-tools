@@ -11,8 +11,10 @@ anything.  Against that guest it:
      start again on the new kernel;
   3. loads amdgpu with the image's amdgpu-probe;
   4. builds userspace/amdgpu-dmabuf-io in the guest and reads from the raw
-     NVMe namespace and from an XFS file into GPU memory, with a fixed and a
-     vectored read, comparing what arrived with the storage.
+     NVMe namespace and from an XFS file, with a fixed and a vectored read,
+     comparing what arrived with the storage. Each is done twice: into a
+     system-memory dma-buf, which checks the kernel's path with no GPU
+     involved, and into GPU memory.
 
 The guest is reached through the SSH config qemu-tool-action exports
 (QEMU_TOOL_SSH_CONFIG), or through `qemu-tool ssh` when --vm names it.
@@ -24,6 +26,7 @@ Prerequisites: qemu-tool 3 on PATH, and a running fleet with one GPU and
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -249,7 +252,13 @@ def _stage_load_amdgpu(guest: Guest) -> None:
         "qemu-tool-action GPU step does the same)")
 
 
-def _stage_p2p_tests(args: argparse.Namespace, guest: Guest) -> None:
+def _stage_p2p_tests(args: argparse.Namespace, guest: Guest) -> list[dict]:
+    """Build the test in the guest and run it against the raw namespace and
+    an XFS file, each twice: into a system-memory dma-buf, which checks the
+    kernel's path with no GPU involved, and into GPU memory.
+
+    Returns one record per read, from the test's RESULT lines.
+    """
     test_dir = Path(args.test_dir)
     sources = [test_dir / "Makefile", *sorted(test_dir.glob("*.cpp"))]
     if not all(s.is_file() for s in sources) or len(sources) < 2:
@@ -264,7 +273,8 @@ def _stage_p2p_tests(args: argparse.Namespace, guest: Guest) -> None:
     device = (f'dev={args.device}' if args.device else
               "dev=$(lsblk -dn -o NAME,TYPE | awk '$2==\"disk\" && $1 ~ "
               "/^nvme/ {print \"/dev/\" $1; exit}')")
-    guest.run(apt + textwrap.dedent(f"""\
+    gpu_verify = f"--verify={args.gpu_verify}"
+    script = apt + textwrap.dedent(f"""\
         cd ~/amdgpu-dmabuf-io
         make test_p2p_io
         lsblk
@@ -275,24 +285,63 @@ def _stage_p2p_tests(args: argparse.Namespace, guest: Guest) -> None:
         fi
 
         # Random data, so the test's comparison shows where a read landed.
-        echo "=== raw NVMe: $dev ==="
         sudo dd if=/dev/urandom of="$dev" bs=1M count=4 oflag=direct status=none
-        sudo ./test_p2p_io "$dev" 2>&1 | tee p2p-raw.log
-        grep -q 'Success: ' p2p-raw.log
-        grep -q 'Vectored success: ' p2p-raw.log
+        echo "=== raw NVMe, system-memory dma-buf: $dev ==="
+        echo "TARGET raw"
+        sudo ./test_p2p_io --udmabuf "$dev" 2>&1
+        echo "=== raw NVMe, GPU memory: $dev ==="
+        sudo ./test_p2p_io {gpu_verify} "$dev" 2>&1
 
-        echo "=== XFS file ==="
         sudo modprobe xfs
         sudo mkfs.xfs -q -f "$dev"
         sudo mkdir -p /mnt/nvme
         sudo mount "$dev" /mnt/nvme
         sudo dd if=/dev/urandom of=/mnt/nvme/test.bin bs=1M count=4 conv=fsync status=none
-        sudo ./test_p2p_io /mnt/nvme/test.bin 2>&1 | tee p2p-xfs.log
-        grep -q 'Success: ' p2p-xfs.log
-        grep -q 'Vectored success: ' p2p-xfs.log
+        echo "=== XFS file, system-memory dma-buf ==="
+        echo "TARGET xfs"
+        sudo ./test_p2p_io --udmabuf /mnt/nvme/test.bin 2>&1
+        echo "=== XFS file, GPU memory ==="
+        sudo ./test_p2p_io {gpu_verify} /mnt/nvme/test.bin 2>&1
         sudo umount /mnt/nvme
-        echo "both tests passed on $(uname -r)"
-    """))
+        echo "all reads completed on $(uname -r)"
+    """)
+
+    # Run it, showing the output as it comes and keeping the RESULT lines.
+    results: list[dict] = []
+    target = ""
+    proc = subprocess.Popen(guest._ssh + ["bash -s"], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, text=True)
+    assert proc.stdin and proc.stdout
+    proc.stdin.write("set -euo pipefail\n" + script)
+    proc.stdin.close()
+    for line in proc.stdout:
+        print(line, end="", flush=True)
+        words = line.split()
+        if words[:1] == ["TARGET"] and len(words) == 2:
+            target = words[1]
+        elif words[:1] == ["RESULT"] and len(words) == 5:
+            results.append({
+                "target": target,
+                "buffer": words[1],
+                "read": words[2],
+                "io": words[3].partition("=")[2],
+                "data": words[4].partition("=")[2],
+            })
+    if proc.wait() != 0:
+        die(f"{guest.name}: the P2P tests failed (exit {proc.returncode})")
+
+    # 2 targets x 2 buffers x 2 reads.
+    if len(results) != 8:
+        die(f"expected 8 results from the P2P tests, got {len(results)}")
+    print("\nP2P results:")
+    for r in results:
+        print(f"  {r['target']:4} {r['buffer']:8} {r['read']:14} "
+              f"io={r['io']:3} data={r['data']}")
+    unverified = [r for r in results if r["data"] != "verified"]
+    if unverified:
+        print(f"\n{len(unverified)} of 8 reads completed without their data "
+              "comparing equal to the storage")
+    return results
 
 
 # ---------------------------------------------------------------------------
@@ -335,6 +384,14 @@ def register(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--no-apt", action="store_true",
                    help="do not install the test's build dependencies in "
                         "the guest")
+    p.add_argument("--gpu-verify", choices=["strict", "report"],
+                   default="strict",
+                   help="what a GPU buffer that does not match the storage "
+                        "means: strict fails the run (default), report "
+                        "records it and carries on. The system-memory "
+                        "dma-buf is always strict")
+    p.add_argument("--results", metavar="FILE",
+                   help="write the outcome of every read here, as JSON")
     p.add_argument("--skip-tests", action="store_true",
                    help="stop once the kernel is running and amdgpu is loaded")
     p.set_defaults(func=run_cmd)
@@ -366,7 +423,13 @@ def run_cmd(args: argparse.Namespace) -> int:
         print("--skip-tests: not running the P2P tests")
     else:
         with _Timer("P2P tests (raw NVMe + XFS)"):
-            _stage_p2p_tests(args, guest)
+            results = _stage_p2p_tests(args, guest)
+        if args.results:
+            with open(args.results, "w") as f:
+                json.dump({"kernel_release": guest.output("uname -r"),
+                           "gpu_verify": args.gpu_verify,
+                           "reads": results}, f, indent=2)
+                f.write("\n")
 
     _print_timing_summary()
     print(f"\nTotal wall-clock: {time.monotonic() - total_start:.1f}s")

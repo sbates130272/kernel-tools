@@ -403,3 +403,6 @@ batesste
 ci
 json
 oras
+gpu
+ok
+udmabuf

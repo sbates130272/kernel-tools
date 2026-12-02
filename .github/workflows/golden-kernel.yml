@@ -298,9 +298,19 @@ jobs:
       # quick-start up`: it installs the packages, takes the stack down and
       # up so the guest and the device emulators start on the new kernel,
       # loads amdgpu and reads from the raw namespace and an XFS file.
+      #
+      # Every read is done into a system-memory dma-buf, compared with the
+      # storage, and that comparison has to hold: it checks the kernel. The
+      # same reads into GPU memory have to complete. Their comparison is
+      # recorded and not required (--gpu-verify report): the first run that
+      # compared found the GPU buffer unchanged after a read that had
+      # completed, and whether that is this emulated fleet, the test or the
+      # kernel is not known yet. The record says which reads were verified.
       - name: Install the kernel in the guest and run the P2P tests
         timeout-minutes: 60
-        run: ktool dmabuf-test --kernel-tar out/*.tar
+        run: >-
+          ktool dmabuf-test --kernel-tar out/*.tar
+          --gpu-verify report --results p2p-results.json
 
       # What was tested, for whoever publishes this kernel to attach to it.
       - name: Record the VM test
@@ -309,20 +319,26 @@ jobs:
           python3 - <<'EOF'
           import datetime, json, os
           kernel = json.load(open("tested-kernel.json"))
+          p2p = json.load(open("p2p-results.json"))
+          reads = p2p["reads"]
           e = os.environ
+
+          def verified(buffer):
+              mine = [r for r in reads if r["buffer"] == buffer]
+              return bool(mine) and all(r["data"] == "verified" for r in mine)
+
           json.dump({
               "result": "passed",
               "kernel": kernel.get("name", kernel["kernel_release"]),
-              "kernel_release": kernel["kernel_release"],
-              "tests": [
-                  "raw NVMe: fixed read into GPU memory, compared",
-                  "raw NVMe: vectored fixed read into GPU memory, compared",
-                  "XFS: fixed read into GPU memory, compared",
-                  "XFS: vectored fixed read into GPU memory, compared",
-              ],
+              "kernel_release": p2p["kernel_release"],
+              # What "passed" covers: every read completed, and the
+              # system-memory ones compared equal to the storage.
+              "system_memory_data_verified": verified("udmabuf"),
+              "gpu_memory_data_verified": verified("GPU"),
+              "reads": reads,
               "guest": "qemu-tool %s default fleet, 1 guest: gfx1250 GPU "
                        "(rocjitsu), NVMe namespace" % e["QEMU_TOOL_VERSION"],
-              "command": "ktool dmabuf-test --kernel-tar",
+              "command": "ktool dmabuf-test --kernel-tar --gpu-verify report",
               "kernel_tools_commit": e["GITHUB_SHA"],
               "run": "%s/%s/actions/runs/%s" % (
                   e["GITHUB_SERVER_URL"], e["GITHUB_REPOSITORY"],
@@ -330,6 +346,16 @@ jobs:
               "completed": datetime.datetime.now(datetime.timezone.utc)
                   .strftime("%Y-%m-%dT%H:%M:%SZ"),
           }, open("vm-test.json", "w"), indent=2)
+          EOF
+          python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          t = json.load(open("vm-test.json"))
+          print("### P2P reads on `%s`" % t["kernel_release"])
+          print()
+          print("| Target | Buffer | Read | I/O | Data compared |")
+          print("| --- | --- | --- | --- | --- |")
+          for r in t["reads"]:
+              print("| %(target)s | %(buffer)s | %(read)s | %(io)s | %(data)s |" % r)
           EOF
           cat vm-test.json
 

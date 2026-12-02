@@ -16,7 +16,10 @@ All notable changes to this project will be documented in this file.
   `patches/dmabuf-72x-backport` let `IORING_OP_READV_FIXED` and
   `IORING_OP_WRITEV_FIXED` use a dma-buf registered buffer, one bio per
   range, on a raw NVMe namespace and on XFS. `test_p2p_io` now compares the
-  GPU buffer with the storage and does a vectored read of three ranges.
+  buffer with the storage and does a vectored read of three ranges, and with
+  `--udmabuf` does both into a system-memory dma-buf, with no GPU involved.
+  `ktool dmabuf-test` runs every read both ways and reports each
+  (`--gpu-verify`, `--results`).
 - **`patches/dmabuf-nvme-rdma`** — an RFC patch giving `nvme-rdma` dma-buf
   backed requests, for I/O between an NVMe-oF target and GPU memory. Compile
   tested only, and not part of the kernel the `golden-kernel` workflow builds.
