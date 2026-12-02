@@ -51,11 +51,9 @@ expect, including autoconf\-generated configure.
 No git operations required.
 .TP
 .B dmabuf\-test
-End-to-end DMA-BUF P2P validation: spin up a rocjitsu GPU VM, build and
-install the 7.2.x backport kernel, build the amdgpu-dkms module, then run
-raw NVMe and XFS filesystem P2P tests.
-Parallel amdgpu source copy overlaps kernel build; all stages are
-idempotent.
+DMA-BUF P2P tests in a running qemu\-tool guest: optionally install a
+dma\-buf kernel in it and restart the fleet on it, load amdgpu, then read
+from raw NVMe and from an XFS file into GPU memory.
 .TP
 .B bnxt
 Build or install the out-of-tree Broadcom bnxt_en and bnxt_re drivers.
@@ -391,49 +389,80 @@ GitHub repository to fetch from (default:
 .IR ROCm/amdgpu ).
 .SS dmabuf\-test
 .B ktool dmabuf\-test
-.RB [ \-\-vm\-name
+.RB [ \-\-kernel\-tar
+.IR FILE ]
+.RB [ \-\-vm
 .IR NAME ]
-.RB [ \-\-ssh\-port
-.IR PORT ]
-.RB [ \-\-kernel\-branch
-.IR REF ]
-.RB [ \-\-skip\-kernel\-build ]
-.RB [ \-\-skip\-dkms ]
-.RB [ \-\-clean ]
-.RB [ \-\-clean\-full ]
+.RB [ \-\-ssh\-config
+.IR FILE ]
+.RB [ \-\-ssh\-host
+.IR ALIAS ]
+.RB [ \-\-stack\-dir
+.IR DIR ]
+.RB [ \-\-test\-dir
+.IR DIR ]
+.RB [ \-\-device
+.IR DEV ]
+.RB [ \-\-boot\-timeout
+.IR SECONDS ]
+.RB [ \-\-no\-apt ]
+.RB [ \-\-skip\-tests ]
 .PP
-Runs the complete DMA-BUF P2P validation pipeline.
-Per-stage timing is printed at the end; all stages are idempotent and
-skipped when their outputs already exist.
+Runs the DMA-BUF P2P tests in a guest that is already up: one booted by
+qemu\-tool\-action in CI, or by
+.B qemu\-tool quick\-start up
+on a workstation.
+It boots and tears down nothing.
+Given a kernel tar file it installs the packages, takes the stack down and
+up so the guest and the device emulators start on the new kernel, loads
+amdgpu, then reads from the raw NVMe namespace and from an XFS file into GPU
+memory.
 Requires
-.BR oras ,
-.BR qemu\-tool ,
-.BR docker ,
-and kernel build tools.
+.B qemu\-tool
+3.
 .TP
-.BI \-\-vm\-name " NAME"
-Name of the test VM (default:
-.IR dmabuf-test ).
+.BI \-\-kernel\-tar " FILE"
+A golden\-kernel tar file
+.RI ( scripts/build\-golden\-kernel.sh )
+whose image and headers packages are installed in the guest first.
+Without it the kernel the guest runs is tested.
 .TP
-.BI \-\-ssh\-port " PORT"
-Host SSH port forwarded to the VM (default: 2232).
+.BI \-\-vm " NAME"
+Reach the guest with
+.BR "qemu\-tool ssh" .
 .TP
-.BI \-\-kernel\-branch " REF"
-Stable kernel branch or tag to build (default:
-.IR v7.2.4 ).
+.BI \-\-ssh\-config " FILE"
+Reach the guest with
+.B ssh \-F
+(default:
+.IR $QEMU_TOOL_SSH_CONFIG ,
+as qemu\-tool\-action sets it).
 .TP
-.B \-\-skip\-kernel\-build
-Skip the kernel build stage and use whatever kernel the VM is already running.
+.BI \-\-ssh\-host " ALIAS"
+The guest's name in the SSH config (default:
+.IR vm1 ).
 .TP
-.B \-\-skip\-dkms
-Skip the amdgpu DKMS build stage.
+.BI \-\-stack\-dir " DIR"
+The fleet's compose stack, for the restart (default: as
+.B qemu\-tool compose
+finds it).
 .TP
-.B \-\-clean
-Remove kernel debs, .config and orig tarballs before running.
+.BI \-\-test\-dir " DIR"
+The test sources (default:
+.IR userspace/amdgpu\-dmabuf\-io ).
 .TP
-.B \-\-clean\-full
-.B \-\-clean
-plus the backing qcow2 and VM metadata.
+.BI \-\-device " DEV"
+Scratch NVMe namespace in the guest, which is overwritten (default: the
+first NVMe disk).
+.TP
+.BI \-\-boot\-timeout " SECONDS"
+How long the guest has to come back on the new kernel (default: 900).
+.TP
+.B \-\-no\-apt
+Do not install the test's build dependencies in the guest.
+.TP
+.B \-\-skip\-tests
+Stop once the kernel is running and amdgpu is loaded.
 .SS bnxt build
 .B ktool bnxt build
 .RB [ \-\-dir

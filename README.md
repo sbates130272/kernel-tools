@@ -52,7 +52,7 @@ ktool man
 | `build-remote` | Build a `localmodconfig` kernel targeting a remote host or VM |
 | `init-update` | Initialise or update the kernel source git repo with standard remotes |
 | `stage-amdgpu` | Stage amdgpu DKMS source from a GitHub release tarball (no git needed) |
-| `dmabuf-test` | Full DMA-BUF P2P validation: rocjitsu GPU VM, 7.2.x kernel, raw NVMe + XFS |
+| `dmabuf-test` | DMA-BUF P2P tests in a running qemu-tool guest: install a dma-buf kernel, raw NVMe + XFS reads into GPU memory |
 | `bnxt` | Build or install OOT Broadcom bnxt\_en/bnxt\_re drivers |
 | `man` | Open the bundled ktool man page |
 
@@ -107,11 +107,30 @@ ktool build-remote \
   --label -my-feature
 ```
 
-### Run the full DMA-BUF P2P test (requires rocjitsu GPU VM infrastructure)
+### Run the DMA-BUF P2P tests in a guest
+
+`dmabuf-test` works on a guest that is already up. CI boots one with
+[qemu-tool-action](https://github.com/sbates130272/qemu-tool-action) (the
+`golden-kernel` workflow); on a workstation qemu-tool 3 does, from a
+qemu-minimal checkout so that `test` can stage the GPU firmware:
 
 ```bash
-ktool dmabuf-test
+qemu-tool quick-start up --yes
+qemu-tool quick-start test --yes
+qemu-tool list                       # the guest's name and its stack
 ```
+
+Then install a kernel from a `golden-kernel` release or build in that guest
+and run the tests. The stack is taken down and brought up again on the new
+kernel; the guest's scratch NVMe namespace is overwritten.
+
+```bash
+ktool dmabuf-test --vm rocm-golden-1 \
+  --stack-dir /var/lib/qemu-tool/stacks/quickstart \
+  --kernel-tar golden-kernel-7.2.6-dmabuf-1.tar
+```
+
+Without `--kernel-tar` it tests the kernel the guest already runs.
 
 ### Cross-compile for ARM64
 

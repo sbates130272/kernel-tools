@@ -5,14 +5,21 @@ name: golden-kernel
 # kernel.ubuntu.com mainline build of that tag. See
 # scripts/build-golden-kernel.sh.
 #
-# A push that touches the series, the script or the P2P test builds the
-# kernel, boots it in a guest with an emulated GPU and NVMe
-# (qemu-tool-action) and runs userspace/amdgpu-dmabuf-io against the raw
-# device and an XFS file. Only a manual run with publish=true then makes a
-# release, golden-kernel-<release>-<rev>, whose tar file and sha256
-# qemu-minimal pins in ansible/playbooks/vm-rocm-golden.yml
-# (golden_kernel_url, golden_kernel_sha256). A release is never replaced: a
-# new build is a new rev.
+# Every run boots a guest with an emulated GPU and NVMe (qemu-tool-action)
+# and has `ktool dmabuf-test` install the kernel in it and run
+# userspace/amdgpu-dmabuf-io against the raw device and an XFS file.
+#
+# Which kernel: the build is hours cold, so it is gated on what goes into
+# it. A push that leaves the series and the build script as they were at
+# the newest golden-kernel release tests that release's kernel and builds
+# nothing; a change to the test, to ktool or to this file is such a push.
+# A push that changes either, and every manual run, builds.
+#
+# Only a manual run with publish=true makes a release,
+# golden-kernel-<release>-<rev>, whose tar file and sha256 qemu-minimal pins
+# in ansible/playbooks/vm-rocm-golden.yml (golden_kernel_url,
+# golden_kernel_sha256). A release is never replaced: a new build is a new
+# rev.
 
 on:
   workflow_dispatch:
@@ -30,6 +37,7 @@ on:
       - 'patches/dmabuf-72x-backport/**'
       - 'scripts/build-golden-kernel.sh'
       - 'userspace/amdgpu-dmabuf-io/**'
+      - 'ktool/ktool/dmabuf_test.py'
       - '.github/workflows/golden-kernel.yml'
 
 concurrency:
@@ -46,8 +54,64 @@ env:
   REV: ${{ inputs.rev || '0' }}
 
 jobs:
+  # Build, or test a kernel that already exists?
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      release: ${{ steps.plan.outputs.release }}
+    steps:
+      - name: Check out kernel-tools
+        uses: actions/checkout@v4.3.1
+
+      - name: Compare the kernel's inputs with the newest release
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          build=true
+          release=
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            why="a manual run always builds"
+          else
+            # Newest first; a release's tag is the commit it was built from.
+            tag=$(gh release list --limit 100 --json tagName \
+              --jq '[.[].tagName | select(startswith("golden-kernel-"))][0] // ""')
+            if [ -z "$tag" ]; then
+              why="there is no golden-kernel release yet"
+            elif ! git fetch --quiet --depth 1 origin "refs/tags/$tag:refs/tags/$tag"; then
+              why="the tag of $tag could not be fetched"
+            elif git diff --quiet "$tag" HEAD -- \
+                ':(glob)patches/dmabuf-72x-backport/*.patch' \
+                scripts/build-golden-kernel.sh; then
+              build=false
+              release=$tag
+              why="the series and the build script are as they were at $tag"
+            else
+              why="the series or the build script changed since $tag:"
+              git diff --stat "$tag" HEAD -- \
+                ':(glob)patches/dmabuf-72x-backport/*.patch' \
+                scripts/build-golden-kernel.sh
+            fi
+          fi
+          echo "build=$build: $why"
+          {
+            echo "build=$build"
+            echo "release=$release"
+          } >> "$GITHUB_OUTPUT"
+          {
+            if [ "$build" = true ]; then
+              echo "Building the kernel: $why."
+            else
+              echo "Not building: $why. Testing the kernel of release \`$release\`."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
   build:
     name: build
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
@@ -81,7 +145,10 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ github.workspace }}/.ccache
-          key: golden-kernel-ccache-${{ github.run_id }}
+          # Keyed on the inputs, not on the run: a rebuild of the same
+          # series finds this entry and saves no new one. A cache per run
+          # is 4 GiB each, and the repository's 10 GiB evicts the others.
+          key: golden-kernel-ccache-${{ hashFiles('patches/dmabuf-72x-backport/*.patch', 'scripts/build-golden-kernel.sh') }}
           restore-keys: golden-kernel-ccache-
 
       - name: Build
@@ -134,12 +201,16 @@ jobs:
             out/config-*
           retention-days: 14
 
-  # The kernel that was just built, in a guest: an emulated gfx1250 GPU
-  # (rocjitsu) and an NVMe namespace. The guest image has a stock kernel, so
-  # the packages are installed and the fleet is restarted on them first.
+  # The kernel, in a guest: an emulated gfx1250 GPU (rocjitsu) and an NVMe
+  # namespace. The guest image has a stock kernel, so the packages are
+  # installed and the fleet is restarted on them first.
   vm-test:
     name: P2P tests in a VM
-    needs: build
+    needs: [plan, build]
+    # Runs when the build was skipped, too: then the kernel is a release's.
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -147,18 +218,24 @@ jobs:
         uses: actions/checkout@v4.3.1
 
       - name: Download the build
+        if: needs.plan.outputs.build == 'true'
         uses: actions/download-artifact@v8
         with:
           name: golden-kernel
           path: out
 
-      - name: Unpack the kernel packages
+      - name: Download the release's kernel
+        if: needs.plan.outputs.build != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ needs.plan.outputs.release }}
         run: |
-          mkdir kernel
-          tar -C kernel -xf out/golden-kernel-*.tar
-          ls -l kernel
+          gh release download "$RELEASE" --dir out \
+            --pattern '*.tar' --pattern '*.tar.sha256'
+          (cd out && sha256sum -c ./*.tar.sha256)
+          ls -l out
 
-      - name: Boot the guest and install the kernel in it
+      - name: Boot the guest
         id: fleet
         uses: sbates130272/qemu-tool-action@v2.2.0
         with:
@@ -166,102 +243,19 @@ jobs:
           vm-count: 1
           gpu: required
           diagnostics: true
-          copy: |
-            kernel:kernel
-            userspace/amdgpu-dmabuf-io:amdgpu-dmabuf-io
-          run: |
-            kver=$(dpkg-deb -f linux-image-*.deb Package)
-            kver=${kver#linux-image-}
-            echo "installing $kver over $(uname -r)"
-            # Headers first: the image's postinst builds the DKMS modules.
-            sudo dpkg -i linux-headers-*.deb
-            sudo dpkg -i linux-image-*.deb
-            sudo dkms autoinstall -k "$kver"
-            sudo dkms status
-            sudo modinfo -k "$kver" -F filename amdgpu
-            # The menu entry ids come from the grub.cfg the packages' postinst
-            # just wrote. The file name sorts after the image's own
-            # 99-rocm-ernic-kernel.cfg, which pins the stock kernel.
-            submenu=$(sudo grep -m1 -o "gnulinux-advanced-[^']*" /boot/grub/grub.cfg | head -1)
-            entry=$(sudo grep -m1 -o "gnulinux-${kver}-advanced-[^']*" /boot/grub/grub.cfg | head -1)
-            [ -n "$submenu" ] && [ -n "$entry" ]
-            echo "GRUB_DEFAULT=\"${submenu}>${entry}\"" |
-              sudo tee /etc/default/grub.d/zz-kernel-under-test.cfg
-            sudo grub-editenv /boot/grub/grubenv unset next_entry
-            sudo update-grub
-            sudo grep -n 'set default=' /boot/grub/grub.cfg
-            sudo grep -q "set default=\"${submenu}>${entry}\"" /boot/grub/grub.cfg
-            echo "$kver" > ~/kernel-under-test
 
-      # Down and up, not a reboot in the guest: the device emulators have to
-      # start again with it. The guest's disk is kept.
-      - name: Restart the fleet on the new kernel
-        run: |
-          ssh() { command ssh -F "$QEMU_TOOL_SSH_CONFIG" -o ConnectTimeout=10 "$@"; }
-          kver=$(ssh vm1 cat kernel-under-test)
-          ssh vm1 sudo systemctl poweroff || true
-          qemu-tool compose down
-          qemu-tool compose up --detach
-          for _ in $(seq 90); do
-            got=$(ssh vm1 uname -r 2>/dev/null || true)
-            [ "$got" = "$kver" ] && break
-            sleep 10
-          done
-          [ "$got" = "$kver" ] || {
-            echo "::error::the guest runs '$got', not $kver"
-            qemu-tool compose ps --all || true
-            exit 1
-          }
-          echo "guest is on $got"
-          ssh vm1 "sudo grep -w bdev_init_dma_buf_io_ctx /proc/kallsyms"
+      # In its own environment, so the qemu-tool on PATH stays the one the
+      # action installed and the fleet's containers run.
+      - name: Install ktool
+        run: pipx install ./ktool
 
-      # As qemu-minimal does it: a retry is amdgpu-probe again, never rmmod.
-      - name: Load amdgpu in the guest
-        run: |
-          ssh() { command ssh -F "$QEMU_TOOL_SSH_CONFIG" "$@"; }
-          for attempt in 1 2 3; do
-            ssh vm1 "sudo timeout 120 /usr/local/bin/amdgpu-probe" || true
-            gpus=$(ssh vm1 "cat /sys/class/kfd/kfd/topology/nodes/*/gpu_id 2>/dev/null | grep -vc '^0$'" || true)
-            if [ "${gpus:-0}" -ge 1 ]; then
-              echo "KFD GPU nodes: $gpus"
-              exit 0
-            fi
-            echo "no KFD GPU node after attempt $attempt: $(ssh vm1 /usr/local/bin/amdgpu-probe --status || echo unknown)"
-          done
-          echo "::error::no KFD GPU node after 3 amdgpu-probe attempts"
-          exit 1
-
-      - name: Run the P2P tests
-        timeout-minutes: 20
-        run: |
-          ssh -F "$QEMU_TOOL_SSH_CONFIG" vm1 bash -s <<'EOF'
-          set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq liburing-dev libdrm-dev xfsprogs
-          cd ~/amdgpu-dmabuf-io
-          make
-          lsblk
-          dev=$(lsblk -dn -o NAME,TYPE | awk '$2=="disk" && $1 ~ /^nvme/ {print "/dev/" $1; exit}')
-          [ -n "$dev" ] || { echo "no NVMe namespace in the guest"; exit 1; }
-          if lsblk -n -o MOUNTPOINT "$dev" | grep -q .; then
-            echo "$dev is in use, not a scratch device"; exit 1
-          fi
-
-          echo "=== raw NVMe: $dev ==="
-          sudo ./test_p2p_io "$dev" 2>&1 | tee p2p-raw.log
-          grep -q 'Success' p2p-raw.log
-
-          echo "=== XFS file ==="
-          sudo modprobe xfs
-          sudo mkfs.xfs -q -f "$dev"
-          sudo mkdir -p /mnt/nvme
-          sudo mount "$dev" /mnt/nvme
-          sudo dd if=/dev/zero of=/mnt/nvme/test.bin bs=4M count=1 status=none
-          sudo ./test_p2p_io /mnt/nvme/test.bin 2>&1 | tee p2p-xfs.log
-          grep -q 'Success' p2p-xfs.log
-          sudo umount /mnt/nvme
-          echo "both tests passed on $(uname -r)"
-          EOF
+      # The command a workstation runs against a fleet from `qemu-tool
+      # quick-start up`: it installs the packages, takes the stack down and
+      # up so the guest and the device emulators start on the new kernel,
+      # loads amdgpu and reads from the raw namespace and an XFS file.
+      - name: Install the kernel in the guest and run the P2P tests
+        timeout-minutes: 60
+        run: ktool dmabuf-test --kernel-tar out/golden-kernel-*.tar
 
       - name: Show the guest's kernel messages on failure
         if: failure() && steps.fleet.outputs.stack-dir != ''
@@ -290,7 +284,9 @@ jobs:
   # Only a kernel that passed the P2P tests is published.
   publish:
     name: publish
-    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.publish &&
+      needs.build.result == 'success' && needs.vm-test.result == 'success'
     needs: [build, vm-test]
     runs-on: ubuntu-latest
     permissions:

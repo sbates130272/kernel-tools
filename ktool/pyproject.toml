@@ -9,10 +9,9 @@ description = "Kernel development tools: cross-compile, build, DKMS, and DMA-BUF
 requires-python = ">=3.10"
 license = "MIT"
 authors = [{name = "Stephen Bates"}]
-# dmabuf-test drives the vfio-user-rocjitsu-vm compose stack, which
-# qemu-tool 2.0.0 removed. CI runs the P2P tests through qemu-tool-action
-# instead (the golden-kernel workflow); this bound is for local use.
-dependencies = ["qemu-tool<2", "argcomplete"]
+# dmabuf-test drives a running guest through qemu-tool 3 (`qemu-tool ssh`,
+# `qemu-tool compose`).
+dependencies = ["qemu-tool>=3,<4", "argcomplete"]
 keywords = ["kernel", "linux", "dkms", "amdgpu", "dmabuf", "p2p", "arm64", "riscv", "cross-compile"]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -50,8 +49,8 @@ ktool build-cross --arch arm64 --config .config
 # Build amdgpu DKMS module
 ktool build-amdgpu-dkms --kernel-ver 6.8.0-60-generic
 
-# Run DMA-BUF P2P validation (rocjitsu GPU + NVMe VM)
-ktool dmabuf-test
+# Install a dma-buf kernel in a running qemu-tool guest and run the P2P tests
+ktool dmabuf-test --vm rocm-golden-1 --kernel-tar golden-kernel-7.2.6-dmabuf-1.tar
 
 # Manage kernel git remotes
 ktool init-update

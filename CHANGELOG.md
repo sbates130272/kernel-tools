@@ -20,6 +20,19 @@ All notable changes to this project will be documented in this file.
   runs `userspace/amdgpu-dmabuf-io` against the raw device and an XFS file,
   which the old workflow had stopped doing. A release is published only after
   it passes.
+  The kernel build is gated on its inputs: a push that leaves the series and
+  the build script as they were at the newest `golden-kernel` release tests
+  that release's kernel and builds nothing.
+
+- **`ktool dmabuf-test`** — rewritten for qemu-tool 3. It no longer boots a
+  VM or builds a kernel; it works on a guest that is already up (from
+  `qemu-tool-action` or `qemu-tool quick-start up`), installs the packages of
+  a `golden-kernel` tar file, restarts the fleet on that kernel, loads amdgpu
+  and runs the raw NVMe and XFS P2P tests. The `golden-kernel` workflow's
+  `vm-test` job now runs this command. The old options (`--vm-name`,
+  `--ssh-port`, `--kernel-branch`, `--skip-kernel-build`, `--skip-dkms`,
+  `--skip-amdgpu-probe`, `--clean`, `--clean-full`) are gone, and ktool
+  depends on `qemu-tool>=3,<4`.
 
 ### Fixed
 
@@ -27,8 +40,6 @@ All notable changes to this project will be documented in this file.
   `rdma_core_pin` in `ernic-pins.yml`, or from the rocm-ernic patches README,
   whose heading the parser used to miss. It no longer falls back to `HEAD`,
   where the series stopped applying.
-- **`ktool dmabuf-test`** — depend on `qemu-tool<2`; 2.0.0 removed the
-  `vfio-user-rocjitsu-vm` compose stack the test drives.
 
 ## [0.1.0] - 2026-10-22
 
