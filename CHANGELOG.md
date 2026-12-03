@@ -33,6 +33,15 @@ All notable changes to this project will be documented in this file.
   layer and the VM test's record attached. The workflow's `rev` input is now
   `build`, and `republish` publishes an older release again under the scheme.
 
+- **`IORING_FEAT_REGBUF_TYPES`** — patch 0024 of
+  `patches/dmabuf-72x-backport` is the mainline commit that reports dma-buf
+  registered buffers in the io_uring features, which the backport missed, so
+  fio and anything else that probes for the flag skipped the path. Patch 0025
+  is the mainline fix that keeps the block layer from reading a dma-buf bio's
+  map as a bvec when it decides whether to split. The series is now version 3
+  (`7.2.6-dmabuf3`), and `ktool dmabuf-test` fails a kernel that does not
+  report the flag.
+
 ### Changed
 
 - **VM-based P2P tests** — moved from `dmabuf-vm-test.yml` to a `vm-test` job

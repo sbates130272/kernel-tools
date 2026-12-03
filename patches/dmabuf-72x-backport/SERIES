@@ -3,5 +3,8 @@
 # whenever a patch is added, removed or changed.
 #   1  the 20-patch backport of the io_uring dma-buf series, with iomap/XFS
 #   2  adds vectored I/O (0021 to 0023)
+#   3  adds two mainline fixes the backport missed: the feature flag
+#      IORING_FEAT_REGBUF_TYPES (0024) and the split check for a dma-buf
+#      bio (0025)
 name=dmabuf
-version=2
+version=3
