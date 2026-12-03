@@ -97,7 +97,7 @@ jobs:
       build-key: ${{ steps.plan.outputs.build-key }}
     steps:
       - name: Check out kernel-tools
-        uses: actions/checkout@v4.3.1
+        uses: actions/checkout@v7.0.1
 
       - name: Compare the kernel's inputs with the releases
         id: plan
@@ -156,7 +156,7 @@ jobs:
     timeout-minutes: 350
     steps:
       - name: Check out kernel-tools
-        uses: actions/checkout@v4.3.1
+        uses: actions/checkout@v7.0.1
 
       # The build is hours cold. A run that changes neither the series nor
       # the script takes the packages an earlier run built from them.
@@ -260,7 +260,7 @@ jobs:
       QEMU_TOOL_VERSION: 3.0.0
     steps:
       - name: Check out kernel-tools
-        uses: actions/checkout@v4.3.1
+        uses: actions/checkout@v7.0.1
 
       - name: Download the build
         if: needs.plan.outputs.build == 'true'
@@ -398,7 +398,7 @@ jobs:
       contents: write
     steps:
       - name: Check out kernel-tools
-        uses: actions/checkout@v4.3.1
+        uses: actions/checkout@v7.0.1
 
       - name: Download the build
         uses: actions/download-artifact@v8
@@ -486,7 +486,7 @@ jobs:
       NAME: ${{ inputs.republish-as }}
     steps:
       - name: Check out kernel-tools
-        uses: actions/checkout@v4.3.1
+        uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
 
