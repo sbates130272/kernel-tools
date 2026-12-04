@@ -166,8 +166,29 @@ request without blocking.
 
 `userspace/amdgpu-dmabuf-io/test_p2p_io` reads three out-of-order ranges with
 gaps and compares the GPU buffer with the storage, on the raw namespace and on
-XFS; the `golden-kernel` workflow runs it. All 23 patches apply to `v7.2.6`
+XFS; the `golden-kernel` workflow runs it. All 25 patches apply to `v7.2.6`
 with `git apply --index`.
+
+## Mainline fixes the backport missed (patches 0024 and 0025)
+
+The series was backported from a branch older than two fixes mainline 7.4
+carries for it. They were found on 2026-12-03 in mainline's history of
+`io_uring/dma-buf.c`, `drivers/dma-buf/dma-buf-io.c` and the io_uring uapi
+header and by a search of commit subjects, which is not every file the series
+touches; there may be others.
+
+Mainline 7.4 reports `IORING_FEAT_REGBUF_TYPES` (`1U << 18`) from
+`io_uring_setup()` when extended buffer registration and dma-buf buffers are
+there. That is commit `21662435a5ee`, which is newer than the branch the
+series was backported from, so versions 1 and 2 register a dma-buf and report
+features `0x3ffff`, without the flag. An application that probes for it, as
+fio does, skips the dma-buf path on those kernels. Patch 0024 is that commit;
+`ktool dmabuf-test` fails a kernel that does not report the flag.
+
+Patch 0025 is commit `801bddbf1e41`. `bio_may_need_split()` read
+`bi_io_vec`, which a dma-buf bio shares with its map, and took the map for
+a bvec, so whether such a bio went through the split check depended on what
+the map's first bytes were. A dma-buf bio now always gets the full check.
 
 NVMe over Fabrics is separate and not built into this kernel: see
 `patches/dmabuf-nvme-rdma`.
@@ -181,6 +202,7 @@ version, which goes up whenever a patch is added, removed or changed:
 | --- | --- |
 | 1 | the 20-patch backport, with the block guard, iomap and XFS support |
 | 2 | adds vectored I/O (0021 to 0023) |
+| 3 | adds two mainline fixes: `IORING_FEAT_REGBUF_TYPES` (0024) and the split check for a dma-buf bio (0025) |
 
 The version is part of the kernel release, so `uname -r` says what a kernel
 can do, and every name is built from the same parts:

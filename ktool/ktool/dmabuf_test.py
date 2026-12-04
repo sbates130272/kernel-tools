@@ -42,6 +42,21 @@ from ktool._util import die, require_cmds
 # What a kernel carrying patches/dmabuf-72x-backport exports.
 _SERIES_SYMBOL = "bdev_init_dma_buf_io_ctx"
 
+_IORING_FEAT_REGBUF_TYPES = 1 << 18
+
+# io_uring_setup(4, &params) and the features word of struct io_uring_params,
+# its sixth __u32. 425 is the syscall's number on every architecture.
+_FEATURES_PROBE = """python3 - <<'EOF'
+import ctypes, os
+params = (ctypes.c_uint32 * 30)()
+libc = ctypes.CDLL(None, use_errno=True)
+fd = libc.syscall(425, 4, ctypes.byref(params))
+if fd < 0:
+    raise SystemExit(os.strerror(ctypes.get_errno()))
+print(hex(params[5]))
+EOF
+"""
+
 # ---------------------------------------------------------------------------
 # Timing
 # ---------------------------------------------------------------------------
@@ -228,6 +243,15 @@ def _stage_check_series(guest: Guest) -> None:
         die(f"the guest's kernel ({kver}) has no {_SERIES_SYMBOL}: it does "
             "not carry the dma-buf series; pass --kernel-tar")
     print(f"{kver} carries the dma-buf series ({_SERIES_SYMBOL})")
+    # Applications probe for the flag before they register a dma-buf, so a
+    # kernel that can do it and does not say so is skipped by them.
+    features = guest.output(_FEATURES_PROBE)
+    if not features:
+        die(f"could not read the io_uring features of {kver}")
+    if not int(features, 16) & _IORING_FEAT_REGBUF_TYPES:
+        die(f"{kver} reports io_uring features {features}, without "
+            "IORING_FEAT_REGBUF_TYPES: it predates version 3 of the series")
+    print(f"io_uring features {features} include IORING_FEAT_REGBUF_TYPES")
 
 
 def _stage_load_amdgpu(guest: Guest) -> None:

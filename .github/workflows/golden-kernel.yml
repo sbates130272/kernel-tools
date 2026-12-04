@@ -51,7 +51,8 @@ on:
       republish:
         description: >-
           Instead of building: an existing release tag to publish again
-          under republish-as, as it is, with a manifest
+          under republish-as, as it is, with a manifest. The republish-as
+          tag has to exist already, at that release's commit
         default: ""
       republish-as:
         description: The name for republish, e.g. linux-7.2.6-dmabuf1-b1
@@ -501,6 +502,16 @@ jobs:
           if gh release view "$NAME" >/dev/null 2>&1; then
             echo "::error::release $NAME exists"; exit 1
           fi
+          # The new release's tag marks the commit the old one was built
+          # from. A workflow's token may not create a tag at an older
+          # commit (the API answers 403), so the tag has to be there
+          # already, pushed by a person. Checked before anything is
+          # published: the registry cannot be undone.
+          commit=$(git rev-parse "$OLD^{commit}")
+          if [ "$(git rev-parse -q --verify "refs/tags/$NAME^{commit}")" != "$commit" ]; then
+            echo "::error::tag $NAME must exist at $commit, the commit of $OLD. Create it with: git tag $NAME $commit && git push origin $NAME"
+            exit 1
+          fi
 
       - name: Check the registry credentials are set
         env:
@@ -544,7 +555,6 @@ jobs:
           python3 scripts/golden-kernel-record.py upgrade old-kernel-build.json \
             "$NAME" "$build" "$series" "$version" old-series "$commit" "$created" \
             > out/kernel-build.json
-          echo "commit=$commit" >> "$GITHUB_ENV"
           cat out/kernel-build.json
           ls -l out
 
@@ -574,7 +584,7 @@ jobs:
             echo "- OCI artifact: \`$(cat out/published-ref.txt)\`"
             echo "- sha256 of \`$NAME.tar\`: \`$(cut -d' ' -f1 "out/$NAME.tar.sha256")\`"
           } > notes.md
-          gh release create "$NAME" --target "$commit" --title "$NAME" \
+          gh release create "$NAME" --verify-tag --title "$NAME" \
             --notes-file notes.md \
             "out/$NAME.tar" "out/$NAME.tar.sha256" "out/$NAME-patches.tar.gz" \
             out/kernel-build.json out/config-*

@@ -406,3 +406,8 @@ oras
 gpu
 ok
 udmabuf
+bddbf
+ee
+ffff
+fio
+vec

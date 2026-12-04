@@ -1,0 +1,36 @@
+From 801bddbf1e4147a69b811c548c35a06a157941b4 Mon Sep 17 00:00:00 2001
+From: Anuj Gupta <anuj20.g@samsung.com>
+Date: Thu, 29 Oct 2026 16:23:30 +0530
+Subject: [PATCH 25/25] block: don't use the bvec fast path for dma-buf bios
+
+bio_may_need_split() reads bi_io_vec, which for dma-buf bios aliases
+bi_dmabuf_map, and interprets the map as a bvec. Always run the full
+split check for dma-buf bios.
+
+Fixes: d88e44f43e93 ("block: introduce dma map backed bio type")
+Signed-off-by: Anuj Gupta <anuj20.g@samsung.com>
+Reviewed-by: Pavel Begunkov <asml.silence@gmail.com>
+Link: https://patch.msgid.link/20261029105330.1427462-1-anuj1072538@gmail.com
+Signed-off-by: Jens Axboe <axboe@kernel.dk>
+(cherry picked from commit 801bddbf1e4147a69b811c548c35a06a157941b4)
+[sbates: context only; 7.2 has bi_bvec_done where mainline has bi_offset]
+Signed-off-by: Stephen Bates <sbates@raithlin.com>
+---
+ block/blk.h | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/block/blk.h b/block/blk.h
+--- a/block/blk.h
++++ b/block/blk.h
+@@ -404,6 +404,8 @@ static inline bool bio_may_need_split(struct bio *bio,
+
+ 	if (!bio->bi_io_vec)
+ 		return true;
++	if (op_is_dmabuf(bio->bi_opf))
++		return true;
+
+ 	bv = __bvec_iter_bvec(bio->bi_io_vec, bio->bi_iter);
+ 	if (bio->bi_iter.bi_size > bv->bv_len - bio->bi_iter.bi_bvec_done)
+--
+2.43.0
+

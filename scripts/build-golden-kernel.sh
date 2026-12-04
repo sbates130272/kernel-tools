@@ -193,6 +193,8 @@ dpkg-deb --fsys-tarfile "$headers" |
         >"$WORK/io_uring.h"
 grep -q IO_REGBUF_TYPE_DMABUF "$WORK/io_uring.h" ||
     die "the headers package's io_uring uapi has no IO_REGBUF_TYPE_DMABUF"
+grep -q IORING_FEAT_REGBUF_TYPES "$WORK/io_uring.h" ||
+    die "the headers package's io_uring uapi has no IORING_FEAT_REGBUF_TYPES"
 grep -qw bdev_init_dma_buf_io_ctx Module.symvers ||
     die "the kernel does not export bdev_init_dma_buf_io_ctx"
 
