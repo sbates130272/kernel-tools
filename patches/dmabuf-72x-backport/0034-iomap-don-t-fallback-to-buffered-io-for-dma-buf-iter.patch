@@ -1,0 +1,85 @@
+From 64799d8923534a10da0b3641bdd4fc2298856053 Mon Sep 17 00:00:00 2001
+From: Mengmeng Zhao <zhaomengmeng@kylinos.cn>
+Date: Mon, 07 Dec 2026 17:30:12 +0800
+Subject: [PATCH 34/38] iomap: don't fallback to buffered io for dma-buf iterator
+
+-ENOTBLK tells the file system to retry the write as buffered I/O.
+A dma-buf iterator has no pages, so it can't fallback. Return the
+real error instead.
+
+-ENOTBLK from the file system's iomap_iter_next_fn callback becomes
+-EOPNOTSUPP if nothing was transferred, while a partial transfer still
+returns its progress.
+
+Only files with a dma-buf I/O tag reach these branches.
+XFS and ext4 add the tag in the last two patches.
+
+V2: remove mapping -EBUSY to -EAGAIN under dma-buf, which will trigger
+ASSERT failure and an infinite loop in xfs_file_dio_write_unaligned.
+(sashiko review)
+
+Signed-off-by: Mengmeng Zhao <zhaomengmeng@kylinos.cn>
+Reviewed-by: Li Wang <liwang@kylinos.cn>
+Signed-off-by: Anuj Gupta <anuj20.g@samsung.com>
+Signed-off-by: Nitesh Shetty <nj.shetty@samsung.com>
+Link: https://lore.kernel.org/r/20261207093012.186688-1-mengmeng.zhao@linux.dev
+[sbates: backport to v7.2.6: context only]
+Signed-off-by: Stephen Bates <sbates@raithlin.com>
+---
+ Documentation/filesystems/iomap/operations.rst |  4 ++++
+ fs/iomap/direct-io.c                           | 12 +++++++++---
+ 2 files changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/Documentation/filesystems/iomap/operations.rst b/Documentation/filesystems/iomap/operations.rst
+--- a/Documentation/filesystems/iomap/operations.rst
++++ b/Documentation/filesystems/iomap/operations.rst
+@@ -513,6 +513,10 @@ Return Values
+    cache before issuing the I/O to storage.
+    The ``->iomap_begin`` or ``->iomap_end`` functions may also return
+    this value.
++   A dma-buf iterator cannot fall back to buffered I/O: a page invalidation
++   failure is returned as is, and ``-ENOTBLK`` from the filesystem's
++   ``iomap_iter_next_fn`` callback becomes ``-EOPNOTSUPP`` when nothing was
++   transferred, or a short I/O if some data was already transferred.
+ 
+  * ``-EIOCBQUEUED``: The asynchronous direct I/O request has been
+    queued and will be completed separately.
+diff --git a/fs/iomap/direct-io.c b/fs/iomap/direct-io.c
+--- a/fs/iomap/direct-io.c
++++ b/fs/iomap/direct-io.c
+@@ -704,8 +704,11 @@ static int iomap_dio_iter(struct iomap_iter *iter, struct iomap_dio *dio)
+  * the correct total number of bytes transferred; this is essential for
+  * completing partial requests asynchronously.
+  *
+- * Returns -ENOTBLK In case of a page invalidation invalidation failure for
+- * writes.  The callers needs to fall back to buffered I/O in this case.
++ * Returns -ENOTBLK in case of a page invalidation failure for writes, and
++ * the caller needs to fall back to buffered I/O.  A dma-buf iterator cannot
++ * use that fallback: the invalidation error is returned as is, and a
++ * filesystem -ENOTBLK becomes -EOPNOTSUPP if nothing was transferred, or a
++ * short I/O if some data was already transferred.
+  */
+ struct iomap_dio *
+ __iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
+@@ -819,7 +822,7 @@ __iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
+ 					 * the caller tries again.
+ 					 */
+ 					ret = -EAGAIN;
+-				} else {
++				} else if (!iov_iter_is_dmabuf_map(iter)) {
+ 					/* fall back to buffered write */
+ 					ret = -ENOTBLK;
+ 				}
+@@ -866,6 +869,9 @@ __iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
+ 	if (ret == -ENOTBLK) {
+ 		wait_for_completion = true;
+ 		ret = 0;
++		/* a partial transfer is still reported as a short I/O */
++		if (!dio->size && iov_iter_is_dmabuf_map(iter))
++			ret = -EOPNOTSUPP;
+ 	}
+ 	if (ret < 0)
+ 		iomap_dio_set_error(dio, ret);
+--
+2.43.0
+

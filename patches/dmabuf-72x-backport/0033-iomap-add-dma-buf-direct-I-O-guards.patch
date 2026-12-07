@@ -1,0 +1,96 @@
+From b14f0112843cae32f697b911ba1d289479d648dd Mon Sep 17 00:00:00 2001
+From: Nitesh Shetty <nj.shetty@samsung.com>
+Date: Tue, 01 Dec 2026 21:29:28 +0530
+Subject: [PATCH 33/38] iomap: add dma-buf direct I/O guards
+
+Direct I/O copies data from the CPU in four places, namely zero-filling
+holes, inline data, bounce pages and integrity metadata.
+A dma-buf iterator has no pages, so refuse it there.
+
+A read that hits a hole or unwritten extent before i_size fails with
+-EOPNOTSUPP, even if I/O for an earlier extent was already submitted.
+
+Holes at or beyond i_size are skipped, as reads are truncated to i_size
+on completion.
+
+Signed-off-by: Mengmeng Zhao <zhaomengmeng@kylinos.cn>
+Signed-off-by: Li Wang <liwang@kylinos.cn>
+Co-developed-by: Yun Wang <arsenova@a7snv.com>
+Signed-off-by: Yun Wang <arsenova@a7snv.com>
+Signed-off-by: Anuj Gupta <anuj20.g@samsung.com>
+Signed-off-by: Nitesh Shetty <nj.shetty@samsung.com>
+Link: https://lore.kernel.org/r/20261201155938.3028275-9-nj.shetty@samsung.com
+[sbates: backport to v7.2.6: iomap_dio_hole_iter() has no block aligned
+ rounding in 7.2, so the hunk is rewritten around the older function]
+Signed-off-by: Stephen Bates <sbates@raithlin.com>
+---
+ fs/iomap/direct-io.c | 33 ++++++++++++++++++++++++++++++++-
+ 1 file changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/fs/iomap/direct-io.c b/fs/iomap/direct-io.c
+--- a/fs/iomap/direct-io.c
++++ b/fs/iomap/direct-io.c
+@@ -418,6 +418,11 @@ static int iomap_dio_bio_iter(struct iomap_iter *iter, struct iomap_dio *dio)
+ 	unsigned int alignment;
+ 	ssize_t ret = 0;
+ 
++	/* integrity metadata is generated from the data pages */
++	if (iov_iter_is_dmabuf_map(dio->submit.iter) &&
++	    (iomap->flags & IOMAP_F_INTEGRITY))
++		return -EOPNOTSUPP;
++
+ 	/*
+ 	 * File systems that write out of place and always allocate new blocks
+ 	 * need each bio to be block aligned as that's the unit of allocation.
+@@ -589,7 +594,25 @@ static int iomap_dio_bio_iter(struct iomap_iter *iter, struct iomap_dio *dio)
+ 
+ static int iomap_dio_hole_iter(struct iomap_iter *iter, struct iomap_dio *dio)
+ {
+-	loff_t length = iov_iter_zero(iomap_length(iter), dio->submit.iter);
++	loff_t length;
++
++	if (iov_iter_is_dmabuf_map(dio->submit.iter)) {
++		length = iomap_length(iter);
++
++		/* zero-filling walks the data pages */
++		if (iter->pos < dio->i_size)
++			return -EOPNOTSUPP;
++		/*
++		 * Past EOF there is nothing to zero.
++		 * The read is truncated to i_size before it is reported, so
++		 * step over the hole.
++		 */
++		iov_iter_advance(dio->submit.iter, length);
++		dio->size += length;
++		return iomap_iter_advance(iter, length);
++	}
++
++	length = iov_iter_zero(iomap_length(iter), dio->submit.iter);
+ 
+ 	dio->size += length;
+ 	if (!length)
+@@ -606,6 +629,10 @@ static int iomap_dio_inline_iter(struct iomap_iter *iomi, struct iomap_dio *dio)
+ 	loff_t pos = iomi->pos;
+ 	u64 copied;
+ 
++	/* inline data is copied from the CPU */
++	if (iov_iter_is_dmabuf_map(iter))
++		return -EOPNOTSUPP;
++
+ 	if (WARN_ON_ONCE(!inline_data))
+ 		return -EIO;
+ 
+@@ -704,6 +731,10 @@ __iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
+ 	if (!iomi.len)
+ 		return NULL;
+ 
++	/* bouncing copies the data from the CPU */
++	if (iov_iter_is_dmabuf_map(iter) && (dio_flags & IOMAP_DIO_BOUNCE))
++		return ERR_PTR(-EOPNOTSUPP);
++
+ 	dio = kmalloc_obj(*dio);
+ 	if (!dio)
+ 		return ERR_PTR(-ENOMEM);
+--
+2.43.0
+

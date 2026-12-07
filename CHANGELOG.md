@@ -20,9 +20,11 @@ All notable changes to this project will be documented in this file.
   `--udmabuf` does both into a system-memory dma-buf, with no GPU involved.
   `ktool dmabuf-test` runs every read both ways and reports each
   (`--gpu-verify`, `--results`).
-- **`patches/dmabuf-nvme-rdma`** — an RFC patch giving `nvme-rdma` dma-buf
-  backed requests, for I/O between an NVMe-oF target and GPU memory. Compile
-  tested only, and not part of the kernel the `golden-kernel` workflow builds.
+- **`patches/dmabuf-nvme-rdma`** — the upstream RFC "nvme-rdma: dma-buf
+  backed I/O" (four patches) backported to `v7.2.6`, for I/O between an
+  NVMe-oF target and GPU memory. It replaces the single patch first written
+  here. Compile tested only, and not part of the kernel the `golden-kernel`
+  workflow builds.
 
 - **Golden kernel naming and manifest** — the series has a version
   (`patches/dmabuf-72x-backport/SERIES`), which is part of the kernel
@@ -41,6 +43,14 @@ All notable changes to this project will be documented in this file.
   map as a bvec when it decides whether to split. The series is now version 3
   (`7.2.6-dmabuf3`), and `ktool dmabuf-test` fails a kernel that does not
   report the flag.
+
+- **File I/O from the upstream RFC** — series version 4 (`7.2.6-dmabuf4`)
+  replaces the local block guard, iomap and XFS patches (0014 to 0017) of
+  `patches/dmabuf-72x-backport` with the 13-patch RFC "fs: dma-buf direct
+  I/O for XFS and ext4" (0026 to 0038). A dma-buf registration is now
+  shared by the `O_DIRECT` files on one device, the raw block device
+  included, and ext4 files work. Compile tested; no version 4 kernel has
+  been built or run yet.
 
 ### Changed
 

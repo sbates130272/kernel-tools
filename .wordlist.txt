@@ -411,3 +411,16 @@ ee
 ffff
 fio
 vec
+DAX
+EBADF
+EOF
+GiB
+crypto
+inode's
+inodes
+nj
+realtime
+samsung
+shetty
+ENODEV
+bufs

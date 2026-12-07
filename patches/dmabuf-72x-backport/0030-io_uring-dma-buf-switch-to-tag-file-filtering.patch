@@ -1,0 +1,92 @@
+From f5565a237f32dd71e37d78d5c69b62e7e081bc1c Mon Sep 17 00:00:00 2001
+From: Pavel Begunkov <asml.silence@gmail.com>
+Date: Tue, 01 Dec 2026 21:29:25 +0530
+Subject: [PATCH 30/38] io_uring/dma-buf: switch to tag file filtering
+
+Instead of enforcing that a dma-buf-io context is used only with the
+registered file, allow sharing it between files with the same tag.
+Drop the reference to that file, so it can be closed while the buffer
+stays registered.
+
+Signed-off-by: Pavel Begunkov <asml.silence@gmail.com>
+Signed-off-by: Anuj Gupta <anuj20.g@samsung.com>
+Signed-off-by: Nitesh Shetty <nj.shetty@samsung.com>
+Link: https://lore.kernel.org/r/20261201155938.3028275-6-nj.shetty@samsung.com
+[sbates: backport to v7.2.6: the vectored import of the local patch 0023 checked
+ the registered file too and is switched to the tag with it]
+Signed-off-by: Stephen Bates <sbates@raithlin.com>
+---
+ io_uring/dma-buf.c | 7 +++----
+ io_uring/dma-buf.h | 6 ++----
+ 2 files changed, 5 insertions(+), 8 deletions(-)
+
+diff --git a/io_uring/dma-buf.c b/io_uring/dma-buf.c
+--- a/io_uring/dma-buf.c
++++ b/io_uring/dma-buf.c
+@@ -4,7 +4,6 @@ static inline void io_release_dmabuf(void *priv)
+ {
+ 	struct io_buf_dma *bd = io_priv_to_dmabuf(priv);
+ 
+-	fput(bd->target_file);
+ 	dma_buf_io_ctx_release(bd->ctx);
+ 	kfree(bd);
+ }
+@@ -47,13 +46,13 @@ int __io_register_dmabuf(struct io_ring_ctx *ctx,
+ 	if (ret)
+ 		goto err;
+ 
+-	bd->target_file = target_file;
+ 	imu->len = dmabuf->size;
+ 	imu->release = io_release_dmabuf;
+ 	imu->priv = bd;
+ 	imu->flags = IO_REGBUF_F_DMABUF | IO_REGBUF_F_UNCLONEABLE;
+ 	imu->dir = IO_IMU_DEST | IO_IMU_SOURCE;
+ 	dma_buf_put(dmabuf);
++	fput(target_file);
+ 	return 0;
+ err:
+ 	kfree(bd);
+@@ -75,13 +74,13 @@ int __io_import_dmabuf_vec(struct io_kiocb *req, int ddir,
+ 			   struct iovec *iov, unsigned nr_iovs)
+ {
+ 	struct iov_dmabuf_seg *segs = (struct iov_dmabuf_seg *)iov;
+-	struct io_buf_dma *bd = imu->priv;
++	struct io_buf_dma *bd = io_buf_to_dmabuf(imu);
+ 	size_t total = 0;
+ 	unsigned i;
+ 
+ 	BUILD_BUG_ON(sizeof(*segs) != sizeof(*iov));
+ 
+-	if (req->file != bd->target_file)
++	if (unlikely(!dma_buf_io_file_compatible(bd->ctx, req->file)))
+ 		return -EBADF;
+ 
+ 	for (i = 0; i < nr_iovs; i++) {
+diff --git a/io_uring/dma-buf.h b/io_uring/dma-buf.h
+--- a/io_uring/dma-buf.h
++++ b/io_uring/dma-buf.h
+@@ -9,7 +9,6 @@
+ 
+ struct io_buf_dma {
+ 	struct dma_buf_io_ctx		*ctx;
+-	struct file			*target_file;
+ };
+ 
+ static inline struct io_buf_dma *io_priv_to_dmabuf(void *data)
+@@ -66,11 +65,10 @@ static inline int io_import_dmabuf_map(struct io_kiocb *req,
+ 				struct io_mapped_ubuf *imu,
+ 				size_t len, size_t offset)
+ {
+-	struct io_buf_dma *bd = io_buf_to_dmabuf(imu);
+-
+ 	if (!IS_ENABLED(CONFIG_DMA_SHARED_BUFFER))
+ 		return -EOPNOTSUPP;
+-	if (req->file != bd->target_file)
++	if (unlikely(!dma_buf_io_file_compatible(io_buf_to_dmabuf(imu)->ctx,
++						 req->file)))
+ 		return -EBADF;
+ 	req->flags |= REQ_F_DMABUF;
+ 	iov_iter_dmabuf_map(iter, ddir, NULL, offset, len);
+--
+2.43.0
+

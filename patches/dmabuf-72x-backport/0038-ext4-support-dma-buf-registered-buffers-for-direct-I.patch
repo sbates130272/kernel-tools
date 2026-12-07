@@ -1,0 +1,164 @@
+From 03cb5fbc2003ae92f0c008ce032f0270aa99bd5b Mon Sep 17 00:00:00 2001
+From: Mengmeng Zhao <zhaomengmeng@kylinos.cn>
+Date: Tue, 01 Dec 2026 21:29:33 +0530
+Subject: [PATCH 38/38] ext4: support dma-buf registered buffers for direct I/O
+
+Implement init_dma_buf_io_ctx and dma_buf_io_tag for ext4, using s_bdev.
+Inodes that can't do direct I/O without the page cache get no tag,
+namely DAX, encryption, verity, inline data and data=journal.
+
+Refuse dma-buf iterators in the buffered and DAX paths.
+A short direct write is returned as is instead of falling back to
+buffered I/O.
+
+Signed-off-by: Mengmeng Zhao <zhaomengmeng@kylinos.cn>
+Signed-off-by: Li Wang <liwang@kylinos.cn>
+Signed-off-by: Anuj Gupta <anuj20.g@samsung.com>
+Signed-off-by: Nitesh Shetty <nj.shetty@samsung.com>
+Link: https://lore.kernel.org/r/20261201155938.3028275-14-nj.shetty@samsung.com
+[sbates: backport to v7.2.6: context only; the short write check sits ahead of
+ the buffered fallback, which 7.2 calls earlier in the block]
+Signed-off-by: Stephen Bates <sbates@raithlin.com>
+---
+ fs/ext4/ext4.h | 10 ++++++++++
+ fs/ext4/file.c | 45 ++++++++++++++++++++++++++++++++++++++++++---
+ 2 files changed, 52 insertions(+), 3 deletions(-)
+
+diff --git a/fs/ext4/ext4.h b/fs/ext4/ext4.h
+--- a/fs/ext4/ext4.h
++++ b/fs/ext4/ext4.h
+@@ -4030,6 +4030,16 @@ static inline bool ext4_inode_can_atomic_write(struct inode *inode)
+ 		EXT4_SB(inode->i_sb)->s_awu_min > 0;
+ }
+ 
++/*
++ * Encrypted inodes can do direct I/O, but it may go through the blk-crypto
++ * fallback, which copies the data through the CPU.
++ */
++static inline bool ext4_inode_can_dmabuf_io(struct inode *inode)
++{
++	return !IS_DAX(inode) && !IS_ENCRYPTED(inode) &&
++	       ext4_dio_alignment(inode) != 0;
++}
++
+ extern int ext4_block_write_begin(handle_t *handle, struct folio *folio,
+ 				  loff_t pos, unsigned len,
+ 				  get_block_t *get_block);
+diff --git a/fs/ext4/file.c b/fs/ext4/file.c
+--- a/fs/ext4/file.c
++++ b/fs/ext4/file.c
+@@ -30,6 +30,7 @@
+ #include <linux/uio.h>
+ #include <linux/mman.h>
+ #include <linux/backing-dev.h>
++#include <linux/blkdev.h>
+ #include "ext4.h"
+ #include "ext4_jbd2.h"
+ #include "xattr.h"
+@@ -66,6 +67,14 @@ static bool ext4_should_use_dio(struct kiocb *iocb, struct iov_iter *iter)
+ 	return IS_ALIGNED(iocb->ki_pos | iov_iter_alignment(iter), dio_align);
+ }
+ 
++static ssize_t ext4_buffered_read_iter(struct kiocb *iocb, struct iov_iter *to)
++{
++	if (iov_iter_is_dmabuf_map(to))
++		return -EOPNOTSUPP;
++
++	return generic_file_read_iter(iocb, to);
++}
++
+ static ssize_t ext4_dio_read_iter(struct kiocb *iocb, struct iov_iter *to)
+ {
+ 	ssize_t ret;
+@@ -88,7 +97,7 @@ static ssize_t ext4_dio_read_iter(struct kiocb *iocb, struct iov_iter *to)
+ 		 * taken.
+ 		 */
+ 		iocb->ki_flags &= ~IOCB_DIRECT;
+-		return generic_file_read_iter(iocb, to);
++		return ext4_buffered_read_iter(iocb, to);
+ 	}
+ 
+ 	ret = iomap_dio_rw(iocb, to, &ext4_iomap_ops, NULL, 0, NULL, 0);
+@@ -117,7 +126,7 @@ static ssize_t ext4_dax_read_iter(struct kiocb *iocb, struct iov_iter *to)
+ 	if (!IS_DAX(inode)) {
+ 		inode_unlock_shared(inode);
+ 		/* Fallback to buffered IO in case we cannot support DAX */
+-		return generic_file_read_iter(iocb, to);
++		return ext4_buffered_read_iter(iocb, to);
+ 	}
+ 	ret = dax_iomap_rw(iocb, to, &ext4_iomap_ops);
+ 	inode_unlock_shared(inode);
+@@ -144,7 +153,7 @@ static ssize_t ext4_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
+ 	if (iocb->ki_flags & IOCB_DIRECT)
+ 		return ext4_dio_read_iter(iocb, to);
+ 
+-	return generic_file_read_iter(iocb, to);
++	return ext4_buffered_read_iter(iocb, to);
+ }
+ 
+ static ssize_t ext4_file_splice_read(struct file *in, loff_t *ppos,
+@@ -308,6 +317,9 @@ static ssize_t ext4_buffered_write_iter(struct kiocb *iocb,
+ 	if (iocb->ki_flags & IOCB_NOWAIT)
+ 		return -EOPNOTSUPP;
+ 
++	if (iov_iter_is_dmabuf_map(from))
++		return -EOPNOTSUPP;
++
+ 	inode_lock(inode);
+ 
+ 	/*
+@@ -621,6 +633,13 @@ static ssize_t ext4_dio_write_iter(struct kiocb *iocb, struct iov_iter *from)
+ 		ssize_t err;
+ 		loff_t endbyte;
+ 
++		/*
++		 * A dma-buf iterator can't go through the page cache, so return
++		 * the short write instead of falling back to buffered I/O.
++		 */
++		if (iov_iter_is_dmabuf_map(from))
++			return ret;
++
+ 		/*
+ 		 * There is no support for atomic writes on buffered-io yet,
+ 		 * we should never fallback to buffered-io for DIO atomic
+@@ -664,6 +683,9 @@ ext4_dax_write_iter(struct kiocb *iocb, struct iov_iter *from)
+ 	bool extend = false;
+ 	struct inode *inode = file_inode(iocb->ki_filp);
+ 
++	if (iov_iter_is_dmabuf_map(from))
++		return -EOPNOTSUPP;
++
+ 	if (iocb->ki_flags & IOCB_NOWAIT) {
+ 		if (!inode_trylock(inode))
+ 			return -EAGAIN;
+@@ -978,10 +1000,27 @@ loff_t ext4_llseek(struct file *file, loff_t offset, int whence)
+ 	return vfs_setpos(file, offset, maxbytes);
+ }
+ 
++static u64 ext4_file_dma_buf_io_tag(struct file *file)
++{
++	struct inode *inode = file_inode(file);
++
++	if (!ext4_inode_can_dmabuf_io(inode))
++		return 0;
++	return bdev_dma_buf_io_tag(inode->i_sb->s_bdev);
++}
++
++static int ext4_file_init_dma_buf_io_ctx(struct file *file,
++					 struct dma_buf_io_ctx *ctx)
++{
++	return bdev_init_dma_buf_io_ctx(file_inode(file)->i_sb->s_bdev, ctx);
++}
++
+ const struct file_operations ext4_file_operations = {
+ 	.llseek		= ext4_llseek,
+ 	.read_iter	= ext4_file_read_iter,
+ 	.write_iter	= ext4_file_write_iter,
++	.init_dma_buf_io_ctx = ext4_file_init_dma_buf_io_ctx,
++	.dma_buf_io_tag	= ext4_file_dma_buf_io_tag,
+ 	.iopoll		= iocb_bio_iopoll,
+ 	.unlocked_ioctl = ext4_ioctl,
+ #ifdef CONFIG_COMPAT
+--
+2.43.0
+
