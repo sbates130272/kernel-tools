@@ -118,6 +118,10 @@ make -C "$SRC/tools/testing/selftests" -j"$JOBS" TARGETS=ublk WERROR=0 \
     LDFLAGS=-static INSTALL_PATH="$WORK/kselftest" install >/dev/null
 [ -x "$WORK/kselftest/ublk/kublk" ] || die "kublk was not built"
 [ -x "$WORK/kselftest/ublk/dmabuf_io" ] || die "dmabuf_io was not built"
+# What every test sources, and the bpftrace scripts some run: the Makefile
+# of this kernel installs neither.
+cp -r "$SRC/tools/testing/selftests/ublk/test_common.sh" \
+    "$SRC/tools/testing/selftests/ublk/trace" "$WORK/kselftest/ublk/"
 
 # ---- output --------------------------------------------------------------
 rm -rf "$OUT/ublk" "$OUT/ublk_drv.ko" "$OUT/run.sh" "$OUT/release"
