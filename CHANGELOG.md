@@ -52,6 +52,11 @@ All notable changes to this project will be documented in this file.
   included, and ext4 files work. Compile tested; no version 4 kernel has
   been built or run yet.
 
+- **`patches/dmabuf-ublk`** — a design note on dma-buf I/O for ublk: why
+  the NVMe pattern does not carry over to a driver with no DMA device, and a
+  possible design that forwards the registration to the server's backing
+  device. A note only; there are no patches.
+
 ### Changed
 
 - **VM-based P2P tests** — moved from `dmabuf-vm-test.yml` to a `vm-test` job
