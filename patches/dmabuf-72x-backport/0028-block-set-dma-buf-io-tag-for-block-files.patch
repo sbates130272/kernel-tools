@@ -1,0 +1,96 @@
+From 6e773e1a787730fa81654efca951a844081e1ffa Mon Sep 17 00:00:00 2001
+From: Nitesh Shetty <nj.shetty@samsung.com>
+Date: Tue, 01 Dec 2026 21:29:23 +0530
+Subject: [PATCH 28/38] block: set dma-buf-io tag for block files
+
+Use the disk sequence number as the tag of block device files.
+It is never reused, so a new disk can't match an old registration.
+
+Based on a patch by Pavel Begunkov:
+https://lore.kernel.org/all/7165ab453cc680276b88f47f9ae89bc4967543cd.1793751001.git.asml.silence@gmail.com/
+
+Signed-off-by: Anuj Gupta <anuj20.g@samsung.com>
+Signed-off-by: Nitesh Shetty <nj.shetty@samsung.com>
+Link: https://lore.kernel.org/r/20261201155938.3028275-4-nj.shetty@samsung.com
+[sbates: backport to v7.2.6: context only]
+Signed-off-by: Stephen Bates <sbates@raithlin.com>
+---
+ block/bdev.c           |  6 +++++-
+ block/fops.c           |  6 ++++++
+ include/linux/blkdev.h | 15 +++++++++++++++
+ 3 files changed, 26 insertions(+), 1 deletion(-)
+
+diff --git a/block/bdev.c b/block/bdev.c
+--- a/block/bdev.c
++++ b/block/bdev.c
+@@ -76,6 +76,7 @@ int bdev_init_dma_buf_io_ctx(struct block_device *bdev,
+ 			     struct dma_buf_io_ctx *ctx)
+ {
+ 	struct gendisk *disk = bdev->bd_disk;
++	int ret;
+ 
+ 	if (ctx->dmabuf->size > UINT_MAX)
+ 		return -EINVAL;
+@@ -83,7 +84,10 @@ int bdev_init_dma_buf_io_ctx(struct block_device *bdev,
+ 		return -EOPNOTSUPP;
+ 	if (bdev_has_integrity_csum(bdev))
+ 		return -EOPNOTSUPP;
+-	return disk->fops->init_dma_buf_io_ctx(bdev, ctx);
++	ret = disk->fops->init_dma_buf_io_ctx(bdev, ctx);
++	if (!ret)
++		ctx->importer_tag = bdev_dma_buf_io_tag(bdev);
++	return ret;
+ }
+ EXPORT_SYMBOL_GPL(bdev_init_dma_buf_io_ctx);
+ 
+diff --git a/block/fops.c b/block/fops.c
+--- a/block/fops.c
++++ b/block/fops.c
+@@ -946,6 +946,11 @@ static int blkdev_init_dma_buf_io_ctx(struct file *file,
+ 	return bdev_init_dma_buf_io_ctx(file_bdev(file), ctx);
+ }
+ 
++static u64 blkdev_dma_buf_io_tag(struct file *file)
++{
++	return bdev_dma_buf_io_tag(file_bdev(file));
++}
++
+ const struct file_operations def_blk_fops = {
+ 	.open		= blkdev_open,
+ 	.release	= blkdev_release,
+@@ -965,6 +970,7 @@ const struct file_operations def_blk_fops = {
+ 	.uring_cmd	= blkdev_uring_cmd,
+ 	.fop_flags	= FOP_BUFFER_RASYNC,
+ 	.init_dma_buf_io_ctx = blkdev_init_dma_buf_io_ctx,
++	.dma_buf_io_tag	= blkdev_dma_buf_io_tag,
+ };
+ 
+ static __init int blkdev_init(void)
+diff --git a/include/linux/blkdev.h b/include/linux/blkdev.h
+--- a/include/linux/blkdev.h
++++ b/include/linux/blkdev.h
+@@ -1698,6 +1698,21 @@ struct block_device_operations {
+ int bdev_init_dma_buf_io_ctx(struct block_device *bdev,
+ 			     struct dma_buf_io_ctx *ctx);
+ 
++/**
++ * bdev_dma_buf_io_tag - get the dma-buf I/O tag of a block device
++ * @bdev: block device to query
++ *
++ * The tag is the disk sequence number, which is never reused.
++ *
++ * Return: the tag, or 0 if the disk doesn't support dma-buf I/O.
++ */
++static inline u64 bdev_dma_buf_io_tag(struct block_device *bdev)
++{
++	if (!bdev->bd_disk->fops->init_dma_buf_io_ctx)
++		return 0;
++	return bdev->bd_disk->diskseq;
++}
++
+ #ifdef CONFIG_COMPAT
+ extern int blkdev_compat_ptr_ioctl(struct block_device *, blk_mode_t,
+ 				      unsigned int, unsigned long);
+--
+2.43.0
+

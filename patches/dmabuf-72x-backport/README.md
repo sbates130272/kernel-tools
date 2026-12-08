@@ -15,6 +15,10 @@ Backport of the 17-commit DMA-BUF io_uring patchset from
 Patches 0001-0017 are the 17 upstream commits, applied via `patch --fuzz=5`.
 Patches 0018-0020 are backport fixups for 7.2.4 API differences.
 
+From series version 4 the last four of the 17 (0014-0017: the block guard,
+iomap and XFS) are gone, replaced by the file I/O series in 0026-0038; see
+below. The numbers of the other patches did not change, so there is a gap.
+
 ## Conflicts and Resolutions
 
 ### Patch 0001 — `include/linux/fs.h` (fuzz 1)
@@ -106,8 +110,7 @@ Output debs land in `/tmp/`:
 After booting the patched kernel, DMA-BUF io symbols are present:
 
 ```
-$ sudo grep -E 'dma_buf_io|iomap_file_init_dma_buf|bdev_init_dma_buf' /proc/kallsyms | head
-ffffffff... T iomap_file_init_dma_buf_io_ctx
+$ sudo grep -E 'dma_buf_io|bdev_init_dma_buf' /proc/kallsyms | head
 ffffffff... T bdev_init_dma_buf_io_ctx
 ffffffff... t blkdev_init_dma_buf_io_ctx
 ```
@@ -166,8 +169,7 @@ request without blocking.
 
 `userspace/amdgpu-dmabuf-io/test_p2p_io` reads three out-of-order ranges with
 gaps and compares the GPU buffer with the storage, on the raw namespace and on
-XFS; the `golden-kernel` workflow runs it. All 25 patches apply to `v7.2.6`
-with `git apply --index`.
+XFS; the `golden-kernel` workflow runs it.
 
 ## Mainline fixes the backport missed (patches 0024 and 0025)
 
@@ -193,6 +195,51 @@ the map's first bytes were. A dma-buf bio now always gets the full check.
 NVMe over Fabrics is separate and not built into this kernel: see
 `patches/dmabuf-nvme-rdma`.
 
+## File I/O on XFS and ext4 (patches 0026 to 0038)
+
+Series version 4 replaces the local block guard, iomap and XFS patches
+(0014 to 0017) with the upstream RFC "fs: dma-buf direct I/O for XFS and
+ext4", 13 patches posted on 2026-12-01:
+<https://lore.kernel.org/io-uring/20261201155938.3028275-1-nj.shetty@samsung.com/>.
+The cover letter is numbered v3 and the patches v4; what is here is what
+`b4 am` assembles from the thread. It is an RFC and not in mainline.
+
+| Patch | What it does |
+| --- | --- |
+| 0026 | `bdev_init_dma_buf_io_ctx()`, the block device setup a file system can call |
+| 0027, 0028 | a file has a dma-buf I/O tag, `->dma_buf_io_tag()`; for a block device it is the disk sequence number |
+| 0029, 0030, 0032 | io_uring checks the tag, not the file the buffer was registered against, and drops its reference to that file |
+| 0031 | registration needs `O_DIRECT` and a tag, whatever the file type |
+| 0033, 0034 | iomap refuses what would copy through the CPU (a hole before EOF, inline data, bounce pages, integrity metadata) and does not fall back to buffered I/O |
+| 0035, 0036 | the blk-crypto fallback and DAX refuse a dma-buf |
+| 0037 | XFS: the tag of the inode's data or realtime device; none for DAX, zoned or stable-page inodes |
+| 0038 | ext4: the tag of `s_bdev`; none for DAX, encrypted, verity, inline data or `data=journal` inodes |
+
+What changes for an application:
+
+- A buffer is registered against a device, through any file on it, and
+  serves every `O_DIRECT` file with the same tag: the raw block device and
+  the XFS or ext4 files whose data is on it. Versions 1 to 3 returned
+  `-EBADF` for any file but the one given at registration.
+- The file given at registration can be closed afterwards.
+- ext4 files work.
+- A read of a hole past EOF is stepped over; versions 1 to 3 failed it. A
+  hole or unwritten extent before EOF still fails with `-EOPNOTSUPP`.
+- A buffer larger than 4 GiB is refused at registration.
+
+How it was backported, on 2026-12-07: the 13 mails applied on `v7.2.6` plus
+0001-0013 and 0018-0025, in order. Eight needed work for 7.2, each noted in
+its commit message: context in four (0028, 0031, 0034, 0038); the integrity
+checksum check the backported block code has, kept in 0026; the hole
+iterator of 7.2 in 0033; and in 0030 and 0032 the vectored import of the
+local patch 0023, which checked the registered file as well. The result compiles with `W=1` with the
+block layer, io_uring, iomap, XFS, ext4, DAX and blk-crypto fallback
+enabled. All 34 patches apply to `v7.2.6` with `git apply --index`.
+
+**Not yet run.** No kernel of version 4 has been built by the
+`golden-kernel` workflow or been through its VM test, and nothing has
+exercised ext4 or a registration shared between files.
+
 ## Names, versions and published kernels
 
 `SERIES` in this directory names the series (`dmabuf`) and gives it a
@@ -203,6 +250,7 @@ version, which goes up whenever a patch is added, removed or changed:
 | 1 | the 20-patch backport, with the block guard, iomap and XFS support |
 | 2 | adds vectored I/O (0021 to 0023) |
 | 3 | adds two mainline fixes: `IORING_FEAT_REGBUF_TYPES` (0024) and the split check for a dma-buf bio (0025) |
+| 4 | file I/O from the upstream RFC (0026 to 0038) in place of the local 0014 to 0017: a registration is shared by the files on a device, and ext4 works |
 
 The version is part of the kernel release, so `uname -r` says what a kernel
 can do, and every name is built from the same parts:

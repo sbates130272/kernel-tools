@@ -1,0 +1,36 @@
+From a3f8a4059863be4d47c36679b39ccae31a0d6135 Mon Sep 17 00:00:00 2001
+From: Mengmeng Zhao <zhaomengmeng@kylinos.cn>
+Date: Tue, 01 Dec 2026 21:29:31 +0530
+Subject: [PATCH 36/38] dax: refuse dma-buf iterators in dax_iomap_rw()
+
+DAX copies data through the CPU, so it can't use a dma-buf iterator.
+XFS and ext4 give DAX inodes no tag, so this is a safety net for other
+callers.
+
+Signed-off-by: Mengmeng Zhao <zhaomengmeng@kylinos.cn>
+Signed-off-by: Li Wang <liwang@kylinos.cn>
+Signed-off-by: Anuj Gupta <anuj20.g@samsung.com>
+Signed-off-by: Nitesh Shetty <nj.shetty@samsung.com>
+Link: https://lore.kernel.org/r/20261201155938.3028275-12-nj.shetty@samsung.com
+Signed-off-by: Stephen Bates <sbates@raithlin.com>
+---
+ fs/dax.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/fs/dax.c b/fs/dax.c
+--- a/fs/dax.c
++++ b/fs/dax.c
+@@ -1759,6 +1759,10 @@ dax_iomap_rw(struct kiocb *iocb, struct iov_iter *iter,
+ 	if (!iomi.len)
+ 		return 0;
+ 
++	/* a dma-buf iterator has no CPU-visible pages to copy through */
++	if (iov_iter_is_dmabuf_map(iter))
++		return -EOPNOTSUPP;
++
+ 	if (iov_iter_rw(iter) == WRITE) {
+ 		lockdep_assert_held_write(&iomi.inode->i_rwsem);
+ 		iomi.flags |= IOMAP_WRITE;
+--
+2.43.0
+

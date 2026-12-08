@@ -1,0 +1,102 @@
+From 093bc98af0ef9635bfc498aac4fe1dc5a298bd85 Mon Sep 17 00:00:00 2001
+From: Nitesh Shetty <nj.shetty@samsung.com>
+Date: Tue, 01 Dec 2026 21:29:21 +0530
+Subject: [PATCH 26/38] block: factor out bdev_init_dma_buf_io_ctx()
+
+Move the block device setup into bdev_init_dma_buf_io_ctx(), so file
+systems can use it for the device backing a file.
+
+Signed-off-by: Anuj Gupta <anuj20.g@samsung.com>
+Signed-off-by: Nitesh Shetty <nj.shetty@samsung.com>
+Link: https://lore.kernel.org/r/20261201155938.3028275-2-nj.shetty@samsung.com
+[sbates: backport to v7.2.6: replaces the local patch of the same name. The
+ backported block code has an integrity checksum check and no size check;
+ the checksum check moves into the new function and the size check comes
+ with this patch]
+Signed-off-by: Stephen Bates <sbates@raithlin.com>
+---
+ block/bdev.c           | 26 ++++++++++++++++++++++++++
+ block/fops.c           |  9 +--------
+ include/linux/blkdev.h |  3 +++
+ 3 files changed, 30 insertions(+), 8 deletions(-)
+
+diff --git a/block/bdev.c b/block/bdev.c
+--- a/block/bdev.c
++++ b/block/bdev.c
+@@ -18,6 +18,7 @@
+ #include <linux/blkpg.h>
+ #include <linux/magic.h>
+ #include <linux/buffer_head.h>
++#include <linux/dma-buf-io.h>
+ #include <linux/swap.h>
+ #include <linux/writeback.h>
+ #include <linux/mount.h>
+@@ -61,6 +62,31 @@ struct block_device *file_bdev(struct file *bdev_file)
+ }
+ EXPORT_SYMBOL(file_bdev);
+ 
++/**
++ * bdev_init_dma_buf_io_ctx - set up a dma-buf I/O context for a block device
++ * @bdev:	block device the context is set up for
++ * @ctx:	context to initialise
++ *
++ * Used by block device files, and by file systems for the device holding
++ * a file's data.
++ *
++ * Return: On success zero is returned, negative error code on failure.
++ */
++int bdev_init_dma_buf_io_ctx(struct block_device *bdev,
++			     struct dma_buf_io_ctx *ctx)
++{
++	struct gendisk *disk = bdev->bd_disk;
++
++	if (ctx->dmabuf->size > UINT_MAX)
++		return -EINVAL;
++	if (!disk->fops->init_dma_buf_io_ctx)
++		return -EOPNOTSUPP;
++	if (bdev_has_integrity_csum(bdev))
++		return -EOPNOTSUPP;
++	return disk->fops->init_dma_buf_io_ctx(bdev, ctx);
++}
++EXPORT_SYMBOL_GPL(bdev_init_dma_buf_io_ctx);
++
+ static void bdev_write_inode(struct block_device *bdev)
+ {
+ 	struct inode *inode = BD_INODE(bdev);
+diff --git a/block/fops.c b/block/fops.c
+--- a/block/fops.c
++++ b/block/fops.c
+@@ -941,16 +941,9 @@ static int blkdev_mmap_prepare(struct vm_area_desc *desc)
+ static int blkdev_init_dma_buf_io_ctx(struct file *file,
+ 				      struct dma_buf_io_ctx *ctx)
+ {
+-	struct block_device *bdev = file_bdev(file);
+-	struct gendisk *disk = bdev->bd_disk;
+-
+ 	if (!(file->f_flags & O_DIRECT))
+ 		return -EINVAL;
+-	if (!disk->fops->init_dma_buf_io_ctx)
+-		return -EOPNOTSUPP;
+-	if (bdev_has_integrity_csum(bdev))
+-		return -EOPNOTSUPP;
+-	return disk->fops->init_dma_buf_io_ctx(bdev, ctx);
++	return bdev_init_dma_buf_io_ctx(file_bdev(file), ctx);
+ }
+ 
+ const struct file_operations def_blk_fops = {
+diff --git a/include/linux/blkdev.h b/include/linux/blkdev.h
+--- a/include/linux/blkdev.h
++++ b/include/linux/blkdev.h
+@@ -1695,6 +1695,9 @@ struct block_device_operations {
+ 	int (*alternative_gpt_sector)(struct gendisk *disk, sector_t *sector);
+ };
+ 
++int bdev_init_dma_buf_io_ctx(struct block_device *bdev,
++			     struct dma_buf_io_ctx *ctx);
++
+ #ifdef CONFIG_COMPAT
+ extern int blkdev_compat_ptr_ioctl(struct block_device *, blk_mode_t,
+ 				      unsigned int, unsigned long);
+--
+2.43.0
+

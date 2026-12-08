@@ -1,0 +1,163 @@
+From 463f9b1fa0a5ae21468bfa633effd3069a0fe03e Mon Sep 17 00:00:00 2001
+From: Nitesh Shetty <nj.shetty@samsung.com>
+Date: Wed, 18 Nov 2026 16:03:24 +0530
+Subject: [PATCH 1/4] nvme: move dma-buf I/O context handling to nvme-core
+
+The dma-buf I/O context handling in pci-dmabuf.c is not specific to
+PCI. Move it to nvme-core so it can be shared by other transports.
+
+Keep the PCI-specific PRP and SGL construction in pci.c.
+
+No functional change.
+
+Signed-off-by: Nitesh Shetty <nj.shetty@samsung.com>
+Signed-off-by: Anuj Gupta <anuj20.g@samsung.com>
+Reviewed-by: Christoph Hellwig <hch@lst.de>
+Link: https://lore.kernel.org/r/20261118103327.1788667-2-anuj20.g@samsung.com
+[sbates: backport to v7.2.6 with the dmabuf series: the backported nvme-pci
+ drops its dma-bufs from nvme_dev_disable(), so that call is renamed
+ and not the one in nvme_remove()]
+Signed-off-by: Stephen Bates <sbates@raithlin.com>
+---
+ drivers/nvme/host/Makefile                   |  2 +-
+ drivers/nvme/host/{pci-dmabuf.c => dmabuf.c} | 12 ++++++++----
+ drivers/nvme/host/{pci-dmabuf.h => dmabuf.h} | 12 ++++++------
+ drivers/nvme/host/pci.c                      |  5 ++---
+ 4 files changed, 17 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/nvme/host/Makefile b/drivers/nvme/host/Makefile
+--- a/drivers/nvme/host/Makefile
++++ b/drivers/nvme/host/Makefile
+@@ -18,9 +18,9 @@ nvme-core-$(CONFIG_BLK_DEV_ZONED)	+= zns.o
+ nvme-core-$(CONFIG_FAULT_INJECTION_DEBUG_FS)	+= fault_inject.o
+ nvme-core-$(CONFIG_NVME_HWMON)		+= hwmon.o
+ nvme-core-$(CONFIG_NVME_HOST_AUTH)	+= auth.o
++nvme-core-$(CONFIG_DMA_SHARED_BUFFER)	+= dmabuf.o
+ 
+ nvme-y					+= pci.o
+-nvme-$(CONFIG_DMA_SHARED_BUFFER)	+= pci-dmabuf.o
+ 
+ nvme-fabrics-y				+= fabrics.o
+ 
+diff --git a/drivers/nvme/host/pci-dmabuf.c b/drivers/nvme/host/dmabuf.c
+similarity index 92%
+rename from drivers/nvme/host/pci-dmabuf.c
+rename to drivers/nvme/host/dmabuf.c
+--- a/drivers/nvme/host/pci-dmabuf.c
++++ b/drivers/nvme/host/dmabuf.c
+@@ -1,12 +1,12 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
+ /*
+- * Code for supporting dma-buf I/O maps in the NVMe driver.
++ * Code for supporting dma-buf I/O maps in the NVMe host drivers.
+  * Copyright (C) 2026 Pavel Begunkov <asml.silence@gmail.com>
+  */
+ 
+ #include <linux/dma-resv.h>
+ 
+-#include "pci-dmabuf.h"
++#include "dmabuf.h"
+ 
+ static void nvme_dmabuf_invalidate_mappings(struct dma_buf_attachment *attach)
+ {
+@@ -104,7 +104,7 @@ static void nvme_dma_buf_io_release(struct dma_buf_io_ctx *base_ctx)
+ 	kfree(ctx);
+ }
+ 
+-void __nvme_pci_remove_dmabuf(struct nvme_dma_buf_list *list)
++void __nvme_remove_dmabufs(struct nvme_dma_buf_list *list)
+ {
+ 	struct nvme_dma_buf_io_ctx *ctx, *tmp;
+ 
+@@ -117,8 +117,9 @@ void __nvme_pci_remove_dmabuf(struct nvme_dma_buf_list *list)
+ 	}
+ 	mutex_unlock(&list->lock);
+ }
++EXPORT_SYMBOL_GPL(__nvme_remove_dmabufs);
+ 
+-const struct dma_buf_io_ops nvme_dma_buf_io_ops = {
++static const struct dma_buf_io_ops nvme_dma_buf_io_ops = {
+ 	.map		= nvme_dma_buf_io_map,
+ 	.unmap		= nvme_dma_buf_io_unmap,
+ 	.release	= nvme_dma_buf_io_release,
+@@ -167,3 +168,6 @@ int __nvme_init_dma_buf_io_ctx(struct nvme_ctrl *ctrl,
+ 	mutex_unlock(&buf_list->lock);
+ 	return ret;
+ }
++EXPORT_SYMBOL_GPL(__nvme_init_dma_buf_io_ctx);
++
++MODULE_IMPORT_NS("DMA_BUF");
+diff --git a/drivers/nvme/host/pci-dmabuf.h b/drivers/nvme/host/dmabuf.h
+similarity index 85%
+rename from drivers/nvme/host/pci-dmabuf.h
+rename to drivers/nvme/host/dmabuf.h
+--- a/drivers/nvme/host/pci-dmabuf.h
++++ b/drivers/nvme/host/dmabuf.h
+@@ -3,8 +3,8 @@
+  * Copyright (C) 2026 Pavel Begunkov <asml.silence@gmail.com>
+  */
+ 
+-#ifndef _NVME_PCI_DMABUF_H
+-#define _NVME_PCI_DMABUF_H
++#ifndef _NVME_DMABUF_H
++#define _NVME_DMABUF_H
+ 
+ #include <linux/dma-buf-io.h>
+ 
+@@ -44,15 +44,15 @@ static inline struct nvme_dmabuf_map *nvme_req_to_map(struct request *req)
+ 	return to_nvme_dmabuf_map(map);
+ }
+ 
+-void __nvme_pci_remove_dmabuf(struct nvme_dma_buf_list *list);
++void __nvme_remove_dmabufs(struct nvme_dma_buf_list *list);
+ int __nvme_init_dma_buf_io_ctx(struct nvme_ctrl *ctrl,
+ 		struct nvme_dma_buf_list *buf_list,
+ 		struct dma_buf_io_ctx *ctx);
+ 
+-static inline void nvme_pci_remove_dmabuf(struct nvme_dma_buf_list *list)
++static inline void nvme_remove_dmabufs(struct nvme_dma_buf_list *list)
+ {
+ 	if (IS_ENABLED(CONFIG_DMA_SHARED_BUFFER))
+-		__nvme_pci_remove_dmabuf(list);
++		__nvme_remove_dmabufs(list);
+ }
+ 
+ static inline int nvme_init_dma_buf_io_ctx(struct nvme_ctrl *ctrl,
+@@ -72,4 +72,4 @@ static inline void nvme_init_buf_list(struct nvme_dma_buf_list *buf_list)
+ }
+ 
+ 
+-#endif /* _NVME_PCI_DMABUF_H */
+\ No newline at end of file
++#endif /* _NVME_DMABUF_H */
+diff --git a/drivers/nvme/host/pci.c b/drivers/nvme/host/pci.c
+--- a/drivers/nvme/host/pci.c
++++ b/drivers/nvme/host/pci.c
+@@ -30,7 +30,7 @@
+ 
+ #include "trace.h"
+ #include "nvme.h"
+-#include "pci-dmabuf.h"
++#include "dmabuf.h"
+ 
+ #define SQ_SIZE(q)	((q)->q_depth << (q)->sqes)
+ #define CQ_SIZE(q)	((q)->q_depth * sizeof(struct nvme_completion))
+@@ -3566,7 +3566,7 @@ static void nvme_dev_disable(struct nvme_dev *dev, bool shutdown)
+ 	mutex_unlock(&dev->shutdown_lock);
+ 
+ 	if (shutdown)
+-		nvme_pci_remove_dmabuf(&dev->dmabufs);
++		nvme_remove_dmabufs(&dev->dmabufs);
+ }
+ 
+ static int nvme_disable_prepare_reset(struct nvme_dev *dev, bool shutdown)
+@@ -4564,6 +4564,5 @@ MODULE_AUTHOR("Matthew Wilcox <willy@linux.intel.com>");
+ MODULE_LICENSE("GPL");
+ MODULE_VERSION("1.0");
+ MODULE_DESCRIPTION("NVMe host PCIe transport driver");
+-MODULE_IMPORT_NS("DMA_BUF");
+ module_init(nvme_init);
+ module_exit(nvme_exit);
+--
+2.43.0
+

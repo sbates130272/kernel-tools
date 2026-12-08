@@ -1,0 +1,148 @@
+From 29bd1dd36661e28eb96f23bd00d3e52b23e35ffa Mon Sep 17 00:00:00 2001
+From: Pavel Begunkov <asml.silence@gmail.com>
+Date: Tue, 01 Dec 2026 21:29:27 +0530
+Subject: [PATCH 32/38] io_uring/dma-buf: get rid of struct io_buf_dma
+
+After the previous patch, struct io_buf_dma only holds the
+dma_buf_io_ctx, so use the context directly.
+
+Fixes: 62e4bf5b25d44 ("io_uring/rsrc: add dmabuf backed registered buffers")
+Signed-off-by: Pavel Begunkov <asml.silence@gmail.com>
+Signed-off-by: Anuj Gupta <anuj20.g@samsung.com>
+Signed-off-by: Nitesh Shetty <nj.shetty@samsung.com>
+Link: https://lore.kernel.org/r/20261201155938.3028275-8-nj.shetty@samsung.com
+[sbates: backport to v7.2.6: context, and the vectored import of the local
+ patch 0023 takes the context from the buffer directly]
+Signed-off-by: Stephen Bates <sbates@raithlin.com>
+---
+ io_uring/dma-buf.c | 20 ++++++--------------
+ io_uring/dma-buf.h | 16 ++++++----------
+ 2 files changed, 12 insertions(+), 24 deletions(-)
+
+diff --git a/io_uring/dma-buf.c b/io_uring/dma-buf.c
+--- a/io_uring/dma-buf.c
++++ b/io_uring/dma-buf.c
+@@ -2,17 +2,14 @@
+ 
+ static inline void io_release_dmabuf(void *priv)
+ {
+-	struct io_buf_dma *bd = io_priv_to_dmabuf(priv);
+-
+-	dma_buf_io_ctx_release(bd->ctx);
+-	kfree(bd);
++	dma_buf_io_ctx_release(io_priv_to_dmabuf(priv));
+ }
+ 
+ int __io_register_dmabuf(struct io_ring_ctx *ctx,
+ 			struct io_uring_regbuf_desc *desc,
+ 			struct io_mapped_ubuf *imu)
+ {
+-	struct io_buf_dma *bd = NULL;
++	struct dma_buf_io_ctx *dmabuf_ctx;
+ 	struct file *target_file = NULL;
+ 	struct dma_buf *dmabuf = NULL;
+ 	int ret;
+@@ -22,10 +19,6 @@ int __io_register_dmabuf(struct io_ring_ctx *ctx,
+ 	if (desc->uaddr || desc->size)
+ 		return -EINVAL;
+ 
+-	bd = kzalloc(sizeof(*bd), GFP_KERNEL);
+-	if (!bd)
+-		return -ENOMEM;
+-
+ 	target_file = fget(desc->target_fd);
+ 	if (!target_file) {
+ 		ret = -EBADF;
+@@ -42,20 +35,19 @@ int __io_register_dmabuf(struct io_ring_ctx *ctx,
+ 		goto err;
+ 
+ 	ret = dma_buf_io_ctx_create(target_file, dmabuf, DMA_BIDIRECTIONAL,
+-				    &bd->ctx);
++				    &dmabuf_ctx);
+ 	if (ret)
+ 		goto err;
+ 
+ 	imu->len = dmabuf->size;
+ 	imu->release = io_release_dmabuf;
+-	imu->priv = bd;
++	imu->priv = dmabuf_ctx;
+ 	imu->flags = IO_REGBUF_F_DMABUF | IO_REGBUF_F_UNCLONEABLE;
+ 	imu->dir = IO_IMU_DEST | IO_IMU_SOURCE;
+ 	dma_buf_put(dmabuf);
+ 	fput(target_file);
+ 	return 0;
+ err:
+-	kfree(bd);
+ 	if (target_file)
+ 		fput(target_file);
+ 	if (dmabuf)
+@@ -74,13 +66,13 @@ int __io_import_dmabuf_vec(struct io_kiocb *req, int ddir,
+ 			   struct iovec *iov, unsigned nr_iovs)
+ {
+ 	struct iov_dmabuf_seg *segs = (struct iov_dmabuf_seg *)iov;
+-	struct io_buf_dma *bd = io_buf_to_dmabuf(imu);
+ 	size_t total = 0;
+ 	unsigned i;
+ 
+ 	BUILD_BUG_ON(sizeof(*segs) != sizeof(*iov));
+ 
+-	if (unlikely(!dma_buf_io_file_compatible(bd->ctx, req->file)))
++	if (unlikely(!dma_buf_io_file_compatible(io_buf_to_dmabuf(imu),
++						 req->file)))
+ 		return -EBADF;
+ 
+ 	for (i = 0; i < nr_iovs; i++) {
+diff --git a/io_uring/dma-buf.h b/io_uring/dma-buf.h
+--- a/io_uring/dma-buf.h
++++ b/io_uring/dma-buf.h
+@@ -7,16 +7,12 @@
+ 
+ #include "rsrc.h"
+ 
+-struct io_buf_dma {
+-	struct dma_buf_io_ctx		*ctx;
+-};
+-
+-static inline struct io_buf_dma *io_priv_to_dmabuf(void *data)
++static inline struct dma_buf_io_ctx *io_priv_to_dmabuf(void *data)
+ {
+ 	return data;
+ }
+ 
+-static inline struct io_buf_dma *io_buf_to_dmabuf(struct io_mapped_ubuf *imu)
++static inline struct dma_buf_io_ctx *io_buf_to_dmabuf(struct io_mapped_ubuf *imu)
+ {
+ 	return io_priv_to_dmabuf(imu->priv);
+ }
+@@ -43,16 +39,16 @@ static inline int io_attach_dmabuf_map(struct io_kiocb *req,
+ 					unsigned issue_flags)
+ {
+ 	bool nowait = issue_flags & IO_URING_F_NONBLOCK;
++	struct io_mapped_ubuf *imu;
+ 	struct dma_buf_io_map *map;
+-	struct io_buf_dma *bd;
+ 
+ 	if (!(req->flags & REQ_F_DMABUF))
+ 		return 0;
+ 	if (!IS_ENABLED(CONFIG_DMA_SHARED_BUFFER))
+ 		return -EOPNOTSUPP;
+ 
+-	bd = io_buf_to_dmabuf(req->buf_node->buf);
+-	map = dma_buf_io_get_map(bd->ctx, nowait);
++	imu = req->buf_node->buf;
++	map = dma_buf_io_get_map(io_buf_to_dmabuf(imu), nowait);
+ 	if (unlikely(IS_ERR(map)))
+ 		return PTR_ERR(map);
+ 	req->dmabuf_map = map;
+@@ -67,7 +63,7 @@ static inline int io_import_dmabuf_map(struct io_kiocb *req,
+ {
+ 	if (!IS_ENABLED(CONFIG_DMA_SHARED_BUFFER))
+ 		return -EOPNOTSUPP;
+-	if (unlikely(!dma_buf_io_file_compatible(io_buf_to_dmabuf(imu)->ctx,
++	if (unlikely(!dma_buf_io_file_compatible(io_buf_to_dmabuf(imu),
+ 						 req->file)))
+ 		return -EBADF;
+ 	req->flags |= REQ_F_DMABUF;
+--
+2.43.0
+

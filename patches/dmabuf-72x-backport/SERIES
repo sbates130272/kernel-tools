@@ -6,5 +6,8 @@
 #   3  adds two mainline fixes the backport missed: the feature flag
 #      IORING_FEAT_REGBUF_TYPES (0024) and the split check for a dma-buf
 #      bio (0025)
+#   4  replaces the local block guard, iomap and XFS patches (0014 to 0017)
+#      with the upstream file I/O RFC (0026 to 0038): tags that share a
+#      registration between the files on a device, and ext4
 name=dmabuf
-version=3
+version=4

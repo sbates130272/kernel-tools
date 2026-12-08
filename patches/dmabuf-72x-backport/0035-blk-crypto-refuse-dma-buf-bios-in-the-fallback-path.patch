@@ -1,0 +1,44 @@
+From 300d3ebde14682826c6f54ba4fe4e4ddc06eda8e Mon Sep 17 00:00:00 2001
+From: Mengmeng Zhao <zhaomengmeng@kylinos.cn>
+Date: Tue, 01 Dec 2026 21:29:30 +0530
+Subject: [PATCH 35/38] blk-crypto: refuse dma-buf bios in the fallback path
+
+Without native inline encryption, blk-crypto encrypts through the
+bio's data pages.
+A dma-buf bio has none, so fail it before the fallback runs.
+Devices with native support are not affected.
+The check can't wait for blk_mq_submit_bio(), as submitters reach the
+fallback before the bio is queued.
+No in-tree user submits such a bio today.
+
+Signed-off-by: Mengmeng Zhao <zhaomengmeng@kylinos.cn>
+Signed-off-by: Li Wang <liwang@kylinos.cn>
+Signed-off-by: Anuj Gupta <anuj20.g@samsung.com>
+Signed-off-by: Nitesh Shetty <nj.shetty@samsung.com>
+Link: https://lore.kernel.org/r/20261201155938.3028275-11-nj.shetty@samsung.com
+Signed-off-by: Stephen Bates <sbates@raithlin.com>
+---
+ block/blk-crypto.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/block/blk-crypto.c b/block/blk-crypto.c
+--- a/block/blk-crypto.c
++++ b/block/blk-crypto.c
+@@ -271,6 +271,14 @@ bool __blk_crypto_submit_bio(struct bio *bio)
+ 			bio_endio_status(bio, BLK_STS_NOTSUPP);
+ 			return false;
+ 		}
++		/*
++		 * The fallback encrypts from the data pages, which a dma-buf
++		 * bio does not have.
++		 */
++		if (op_is_dmabuf(bio->bi_opf)) {
++			bio_endio_status(bio, BLK_STS_NOTSUPP);
++			return false;
++		}
+ 		return blk_crypto_fallback_bio_prep(bio);
+ 	}
+ 
+--
+2.43.0
+
