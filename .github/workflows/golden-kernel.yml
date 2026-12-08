@@ -9,6 +9,10 @@ name: golden-kernel
 # and has `ktool dmabuf-test` install the kernel in it and run
 # userspace/amdgpu-dmabuf-io against the raw device and an XFS file.
 #
+# A second guest tests patches/dmabuf-ublk, which are not in the kernel: it
+# boots the same kernel and swaps in a ublk_drv built from the patched
+# source (the `ublk-test` job). Nothing is published on its word.
+#
 # Names. The series has a name and a version (the SERIES file beside the
 # patches), and both are in the kernel release:
 #
@@ -65,6 +69,8 @@ on:
       - 'scripts/publish-golden-kernel.sh'
       - 'userspace/amdgpu-dmabuf-io/**'
       - 'ktool/ktool/dmabuf_test.py'
+      - 'patches/dmabuf-ublk/**'
+      - 'scripts/build-ublk-dmabuf-test.sh'
       - '.github/workflows/golden-kernel.yml'
 
 concurrency:
@@ -78,6 +84,9 @@ env:
   # The guest's release: the modules a bake builds against these headers
   # are compiled by this gcc.
   BUILD_IMAGE: ubuntu:26.04
+  # The qemu-tool both VM jobs boot their guest with. 3.1.0 is the first
+  # that can boot a guest on a kernel of the job's own.
+  QEMU_TOOL_VERSION: 3.1.0
   REGISTRY_REPO: docker.io/sbates130272/batesste-ci-images-linux-golden-kernel
   # What decides the kernel. A change to anything else builds nothing new.
   KERNEL_INPUTS: >-
@@ -257,8 +266,6 @@ jobs:
       (needs.build.result == 'success' || needs.build.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 120
-    env:
-      QEMU_TOOL_VERSION: 3.0.0
     steps:
       - name: Check out kernel-tools
         uses: actions/checkout@v7.0.1
@@ -283,7 +290,7 @@ jobs:
 
       - name: Boot the guest
         id: fleet
-        uses: sbates130272/qemu-tool-action@v2.2.0
+        uses: sbates130272/qemu-tool-action@v2.4.0
         with:
           qemu-tool-version: ${{ env.QEMU_TOOL_VERSION }}
           vm-count: 1
@@ -373,7 +380,7 @@ jobs:
       - name: Tear the fleet down
         id: down
         if: always() && steps.fleet.outputs.stack-dir != ''
-        uses: sbates130272/qemu-tool-action@v2.2.0
+        uses: sbates130272/qemu-tool-action@v2.4.0
         with:
           operation: down
 
@@ -383,6 +390,118 @@ jobs:
         with:
           name: golden-kernel-vm-logs
           path: ${{ steps.down.outputs.logs-dir }}
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # patches/dmabuf-ublk on the same kernel. They change one module and add
+  # selftests, so no second kernel is built: scripts/build-ublk-dmabuf-test.sh
+  # builds ublk_drv.ko against the kernel's headers package, and kublk. The
+  # guest boots the kernel (qemu-tool-action installs the packages into a
+  # copy of the guest image), loads that module and runs the selftests.
+  # An RFC on top of the kernel, not part of it: publish does not wait for it.
+  ublk-test:
+    name: ublk dma-buf selftests in a VM
+    needs: [plan, build]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out kernel-tools
+        uses: actions/checkout@v7.0.1
+
+      - name: Download the build
+        if: needs.plan.outputs.build == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: golden-kernel
+          path: out
+
+      - name: Download the release's kernel
+        if: needs.plan.outputs.build != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ needs.plan.outputs.release }}
+        run: |
+          gh release download "$RELEASE" --dir out \
+            --pattern '*.tar' --pattern '*.tar.sha256'
+          (cd out && sha256sum -c ./*.tar.sha256)
+          ls -l out
+
+      # In the image the kernel was built in: the headers package carries
+      # host programs (modpost, objtool) built there.
+      - name: Build the patched ublk_drv and the selftests
+        id: test-build
+        run: |
+          mkdir -p ublk-work ublk-test kernel-debs
+          docker run --rm -v "$PWD:/src" -w /src "$BUILD_IMAGE" bash -euxc '
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq
+            apt-get install -y -qq bc bison build-essential ca-certificates \
+              flex git kmod libelf-dev libssl-dev liburing-dev python3 rsync
+            git config --global --add safe.directory "*"
+            scripts/build-ublk-dmabuf-test.sh --kernel-tar out/*.tar \
+              --work /src/ublk-work --out /src/ublk-test
+            cp ublk-work/kernel/*.deb kernel-debs/
+            rm -rf /src/ublk-work
+          '
+          sudo chown -R "$(id -u):$(id -g)" ublk-test kernel-debs
+          ls -l kernel-debs
+          echo "release=$(cat ublk-test/release)" >> "$GITHUB_OUTPUT"
+
+      - name: Boot the guest on the kernel and run the selftests
+        id: fleet
+        uses: sbates130272/qemu-tool-action@v2.4.0
+        with:
+          qemu-tool-version: ${{ env.QEMU_TOOL_VERSION }}
+          vm-count: 1
+          gpu: 'false'
+          kernel-debs: kernel-debs
+          kernel-release: ${{ steps.test-build.outputs.release }}
+          diagnostics: true
+          copy: |
+            ublk-test:ublk-test
+          run: |
+            sudo ./run.sh 2>&1 | tee "$HOME/ublk-test.log"
+
+      - name: Summarise
+        if: always() && steps.fleet.outputs.stack-dir != ''
+        run: |
+          ssh -F "$QEMU_TOOL_SSH_CONFIG" -o ConnectTimeout=10 vm1 \
+            'cat ublk-test.log' > ublk-test.log || true
+          {
+            echo "### ublk dma-buf selftests on \`$RELEASE\`"
+            echo
+            echo '| Test | Result |'
+            echo '| --- | --- |'
+            sed -n 's/^result: \([^ ]*\) \(.*\)$/| \1 | \2 |/p' ublk-test.log
+          } >> "$GITHUB_STEP_SUMMARY"
+        env:
+          RELEASE: ${{ steps.test-build.outputs.release }}
+
+      - name: Show the guest's kernel messages on failure
+        if: failure() && steps.fleet.outputs.stack-dir != ''
+        run: |
+          ssh -F "$QEMU_TOOL_SSH_CONFIG" -o ConnectTimeout=10 vm1 \
+            "uname -r; sudo dmesg | tail -n 150" || true
+          qemu-tool compose ps --all || true
+
+      - name: Tear the fleet down
+        id: down
+        if: always() && steps.fleet.outputs.stack-dir != ''
+        uses: sbates130272/qemu-tool-action@v2.4.0
+        with:
+          operation: down
+
+      - name: Upload the logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: golden-kernel-ublk-test
+          path: |
+            ublk-test.log
+            ${{ steps.down.outputs.logs-dir }}
           if-no-files-found: ignore
           retention-days: 14
 

@@ -1,0 +1,836 @@
+From d227a11a2413ae1babd6ba60d68d651e9d796704 Mon Sep 17 00:00:00 2001
+From: Stephen Bates <sbates@raithlin.com>
+Date: Tue, 08 Dec 2026 16:08:38 -0600
+Subject: [RFC PATCH 2/2] selftests: ublk: add a dma-buf target and tests
+
+Add a kublk target for UBLK_F_DMABUF. It stands in for a server that
+drives a device which can do DMA to a dma-buf: it gets the file
+descriptor for a dma-buf id, maps it with mmap(), and copies between
+that mapping and a backing file where a real server would have its
+device move the data. A thread waits for revoke events, unmaps and
+answers them. With --ignore_events it does not answer, to exercise the
+driver's timeout.
+
+Add dmabuf_io, a client that registers a udmabuf with io_uring against
+a block device, writes and reads it with fixed buffer I/O, checks the
+data against ordinary I/O, and reports how long the unregistration
+took.
+
+test_dmabuf_01 runs the client against the target. test_dmabuf_02 does
+the same with a server that ignores revoke events, and expects the
+unregistration to take the timeout and the server to have been killed.
+
+The target maps the dma-buf by CPU, so it works with any dma-buf that
+allows that, a udmabuf here. A udmabuf never moves, so the tests cover
+revokes on unregistration and on device removal but not one started by
+an exporter.
+
+Both tests pass in a QEMU/KVM guest on v7.2.6 with KASAN and lockdep,
+with nothing in the kernel log.
+
+Signed-off-by: Stephen Bates <sbates@raithlin.com>
+---
+ tools/testing/selftests/ublk/Makefile          |   7 +-
+ tools/testing/selftests/ublk/config            |   1 +
+ tools/testing/selftests/ublk/dmabuf.c          | 370 ++++++++++++++++++++++++
+ tools/testing/selftests/ublk/dmabuf_io.c       | 224 ++++++++++++++
+ tools/testing/selftests/ublk/kublk.c           |   2 +
+ tools/testing/selftests/ublk/kublk.h           |   7 +
+ tools/testing/selftests/ublk/test_dmabuf_01.sh |  48 +++
+ tools/testing/selftests/ublk/test_dmabuf_02.sh |  49 ++++
+ 8 files changed, 706 insertions(+), 2 deletions(-)
+
+diff --git a/tools/testing/selftests/ublk/Makefile b/tools/testing/selftests/ublk/Makefile
+--- a/tools/testing/selftests/ublk/Makefile
++++ b/tools/testing/selftests/ublk/Makefile
+@@ -58,6 +58,9 @@ TEST_PROGS += test_shmemzc_02.sh
+ TEST_PROGS += test_shmemzc_03.sh
+ TEST_PROGS += test_shmemzc_04.sh
+ 
++TEST_PROGS += test_dmabuf_01.sh
++TEST_PROGS += test_dmabuf_02.sh
++
+ TEST_PROGS += test_stress_01.sh
+ TEST_PROGS += test_stress_02.sh
+ TEST_PROGS += test_stress_03.sh
+@@ -70,8 +73,8 @@ TEST_PROGS += test_stress_09.sh
+ 
+ TEST_FILES := settings
+ 
+-TEST_GEN_PROGS_EXTENDED = kublk metadata_size
+-STANDALONE_UTILS := metadata_size.c
++TEST_GEN_PROGS_EXTENDED = kublk metadata_size dmabuf_io
++STANDALONE_UTILS := metadata_size.c dmabuf_io.c
+ 
+ LOCAL_HDRS += $(wildcard *.h)
+ include ../lib.mk
+diff --git a/tools/testing/selftests/ublk/config b/tools/testing/selftests/ublk/config
+--- a/tools/testing/selftests/ublk/config
++++ b/tools/testing/selftests/ublk/config
+@@ -1 +1,2 @@
+ CONFIG_BLK_DEV_UBLK=m
++CONFIG_UDMABUF=y
+diff --git a/tools/testing/selftests/ublk/dmabuf.c b/tools/testing/selftests/ublk/dmabuf.c
+new file mode 100644
+--- /dev/null
++++ b/tools/testing/selftests/ublk/dmabuf.c
+@@ -0,0 +1,370 @@
++// SPDX-License-Identifier: GPL-2.0
++
++/*
++ * dma-buf ublk target, for testing UBLK_F_DMABUF.
++ *
++ * A stand-in for a server that drives a device which can do DMA to a
++ * dma-buf. There is no such device here: the target maps the dma-buf with
++ * mmap() and copies between that mapping and a backing file, where a real
++ * server would map it for its device and let the device move the data. So
++ * it only works with dma-bufs that can be mapped by the CPU, such as a
++ * udmabuf.
++ *
++ * Requests without UBLK_IO_F_DMABUF are served from the io buffer.
++ */
++
++#include "kublk.h"
++
++#define DMABUF_MAX_MAPS	16
++
++struct dmabuf_map {
++	__u32 id;
++	int fd;
++	void *base;
++	size_t size;
++};
++
++struct dmabuf_tgt {
++	struct ublk_dev *dev;
++	/* protects maps, and keeps a mapping in place during a copy */
++	pthread_mutex_t lock;
++	struct dmabuf_map maps[DMABUF_MAX_MAPS];
++	pthread_t event_thread;
++	bool event_thread_started;
++	bool stop;
++	bool ignore_events;
++};
++
++/*
++ * kublk's control ring belongs to its main thread, so each caller here
++ * brings its own.
++ */
++static int dmabuf_ctrl_cmd(struct io_uring *ring, struct ublk_dev *dev,
++			   __u32 cmd_op, __u64 data)
++{
++	struct ublksrv_ctrl_cmd *cmd;
++	struct io_uring_sqe *sqe;
++	struct io_uring_cqe *cqe;
++	int ret;
++
++	sqe = io_uring_get_sqe(ring);
++	if (!sqe)
++		return -ENOMEM;
++
++	memset(sqe, 0, 2 * sizeof(*sqe));
++	cmd = ublk_get_sqe_cmd(sqe);
++	sqe->fd = dev->ctrl_fd;
++	sqe->opcode = IORING_OP_URING_CMD;
++	cmd->dev_id = dev->dev_info.dev_id;
++	cmd->queue_id = -1;
++	cmd->data[0] = data;
++	ublk_set_sqe_cmd_op(sqe, cmd_op);
++
++	ret = io_uring_submit(ring);
++	if (ret < 0)
++		return ret;
++	do {
++		ret = io_uring_wait_cqe(ring, &cqe);
++	} while (ret == -EINTR);
++	if (ret < 0)
++		return ret;
++	ret = cqe->res;
++	io_uring_cqe_seen(ring, cqe);
++	return ret;
++}
++
++static int dmabuf_ctrl_cmd_once(struct ublk_dev *dev, __u32 cmd_op, __u64 data)
++{
++	struct io_uring ring;
++	int ret;
++
++	ret = io_uring_queue_init(2, &ring, IORING_SETUP_SQE128);
++	if (ret < 0)
++		return ret;
++	ret = dmabuf_ctrl_cmd(&ring, dev, cmd_op, data);
++	io_uring_queue_exit(&ring);
++	return ret;
++}
++
++static struct dmabuf_map *dmabuf_find_map(struct dmabuf_tgt *tgt, __u32 id)
++{
++	int i;
++
++	for (i = 0; i < DMABUF_MAX_MAPS; i++)
++		if (tgt->maps[i].id == id)
++			return &tgt->maps[i];
++	return NULL;
++}
++
++static void dmabuf_drop_map(struct dmabuf_map *map)
++{
++	munmap(map->base, map->size);
++	close(map->fd);
++	memset(map, 0, sizeof(*map));
++}
++
++/* Take hold of the dma-buf and map it: what a real server does once per id */
++static struct dmabuf_map *dmabuf_get_map(struct dmabuf_tgt *tgt, __u32 id)
++{
++	struct dmabuf_map *map = dmabuf_find_map(tgt, id);
++	off_t size;
++	void *base;
++	int fd;
++
++	if (map)
++		return map;
++
++	/* id 0 is never used by the driver, so it marks a free slot */
++	map = dmabuf_find_map(tgt, 0);
++	if (!map) {
++		ublk_err("%s: too many dma-bufs\n", __func__);
++		return NULL;
++	}
++
++	fd = dmabuf_ctrl_cmd_once(tgt->dev, UBLK_U_CMD_GET_DMABUF_FD, id);
++	if (fd < 0) {
++		ublk_err("%s: get fd for dma-buf %u failed: %d\n", __func__,
++			 id, fd);
++		return NULL;
++	}
++
++	size = lseek(fd, 0, SEEK_END);
++	base = size > 0 ? mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED,
++			       fd, 0) : MAP_FAILED;
++	if (base == MAP_FAILED) {
++		ublk_err("%s: can't map dma-buf %u: %s\n", __func__, id,
++			 strerror(errno));
++		close(fd);
++		dmabuf_ctrl_cmd_once(tgt->dev, UBLK_U_CMD_PUT_DMABUF, id);
++		return NULL;
++	}
++
++	map->id = id;
++	map->fd = fd;
++	map->base = base;
++	map->size = size;
++	ublk_dbg(UBLK_DBG_DEV, "dma-buf %u mapped, %zu bytes\n", id,
++		 (size_t)size);
++	return map;
++}
++
++static int dmabuf_rw(struct dmabuf_tgt *tgt, const struct ublksrv_io_desc *iod,
++		     int fd, __u64 offset, __u32 len)
++{
++	__u32 buf_off = ublk_dmabuf_offset(iod->addr);
++	struct dmabuf_map *map;
++	int ret;
++
++	pthread_mutex_lock(&tgt->lock);
++	map = dmabuf_get_map(tgt, ublk_dmabuf_id(iod->addr));
++	if (!map) {
++		ret = -EIO;
++	} else if ((__u64)buf_off + len > map->size) {
++		ret = -EINVAL;
++	} else {
++		if (ublksrv_get_op(iod) == UBLK_IO_OP_READ)
++			ret = pread(fd, map->base + buf_off, len, offset);
++		else
++			ret = pwrite(fd, map->base + buf_off, len, offset);
++		if (ret < 0)
++			ret = -errno;
++	}
++	pthread_mutex_unlock(&tgt->lock);
++	return ret;
++}
++
++static int ublk_dmabuf_queue_io(struct ublk_thread *t, struct ublk_queue *q,
++				int tag)
++{
++	const struct ublksrv_io_desc *iod = ublk_get_iod(q, tag);
++	struct dmabuf_tgt *tgt = q->dev->private_data;
++	struct ublk_io *io = ublk_get_io(q, tag);
++	__u64 offset = iod->start_sector << 9;
++	__u32 len = iod->nr_sectors << 9;
++	int fd = q->dev->fds[1];
++	int ret;
++
++	switch (ublksrv_get_op(iod)) {
++	case UBLK_IO_OP_FLUSH:
++		ret = fdatasync(fd) ? -errno : 0;
++		break;
++	case UBLK_IO_OP_READ:
++	case UBLK_IO_OP_WRITE:
++		if (iod->op_flags & UBLK_IO_F_DMABUF) {
++			ret = dmabuf_rw(tgt, iod, fd, offset, len);
++			break;
++		}
++		if (ublksrv_get_op(iod) == UBLK_IO_OP_READ)
++			ret = pread(fd, io->buf_addr, len, offset);
++		else
++			ret = pwrite(fd, io->buf_addr, len, offset);
++		if (ret < 0)
++			ret = -errno;
++		break;
++	default:
++		ret = -ENOTSUP;
++		break;
++	}
++
++	ublk_complete_io(t, q, tag, ret);
++	return 0;
++}
++
++/*
++ * Answer revoke events: the exporter is about to move a dma-buf, or the
++ * client unregistered it. Take it out of use, then tell the driver.
++ */
++static void *dmabuf_event_fn(void *data)
++{
++	struct dmabuf_tgt *tgt = data;
++	struct dmabuf_map *map;
++	struct io_uring ring;
++	int ret;
++
++	ret = io_uring_queue_init(2, &ring, IORING_SETUP_SQE128);
++	if (ret < 0) {
++		ublk_err("%s: ring init failed: %d\n", __func__, ret);
++		return NULL;
++	}
++
++	while (!tgt->stop) {
++		__u32 id;
++
++		ret = dmabuf_ctrl_cmd(&ring, tgt->dev,
++				      UBLK_U_CMD_WAIT_DMABUF_EVENT, 0);
++		if (ret <= 0) {
++			/* -ENODEV: not started yet, or stopped */
++			if (ret != -ENODEV && ret != -EINTR)
++				ublk_err("%s: wait failed: %d\n", __func__,
++					 ret);
++			usleep(10000);
++			continue;
++		}
++
++		id = ret & ~UBLK_DMABUF_EVENT_GONE;
++		ublk_dbg(UBLK_DBG_DEV, "dma-buf %u revoked%s\n", id,
++			 ret & UBLK_DMABUF_EVENT_GONE ? ", gone" : "");
++		if (tgt->ignore_events)
++			continue;
++
++		pthread_mutex_lock(&tgt->lock);
++		map = dmabuf_find_map(tgt, id);
++		if (map)
++			dmabuf_drop_map(map);
++		pthread_mutex_unlock(&tgt->lock);
++
++		ret = dmabuf_ctrl_cmd(&ring, tgt->dev, UBLK_U_CMD_PUT_DMABUF,
++				      id);
++		if (ret < 0)
++			ublk_err("%s: put dma-buf %u failed: %d\n", __func__,
++				 id, ret);
++	}
++
++	io_uring_queue_exit(&ring);
++	return NULL;
++}
++
++static int ublk_dmabuf_tgt_init(const struct dev_ctx *ctx,
++				struct ublk_dev *dev)
++{
++	struct ublk_params p = {
++		.types = UBLK_PARAM_TYPE_BASIC,
++		.basic = {
++			.attrs = UBLK_ATTR_VOLATILE_CACHE,
++			.logical_bs_shift	= 9,
++			.physical_bs_shift	= 12,
++			.io_opt_shift	= 12,
++			.io_min_shift	= 9,
++			.max_sectors = dev->dev_info.max_io_buf_bytes >> 9,
++		},
++	};
++	struct dmabuf_tgt *tgt;
++	int ret;
++
++	if (dev->dev_info.flags & (UBLK_F_SUPPORT_ZERO_COPY |
++				   UBLK_F_AUTO_BUF_REG | UBLK_F_USER_COPY |
++				   UBLK_F_BATCH_IO)) {
++		ublk_err("%s: only the plain copy mode is supported\n",
++			 __func__);
++		return -EINVAL;
++	}
++
++	/* buffered: O_DIRECT cannot pin every kind of dma-buf mapping */
++	ret = backing_file_tgt_init(dev, 0);
++	if (ret)
++		return ret;
++	if (dev->tgt.nr_backing_files != 1)
++		return -EINVAL;
++
++	tgt = calloc(1, sizeof(*tgt));
++	if (!tgt)
++		return -ENOMEM;
++	tgt->dev = dev;
++	tgt->ignore_events = ctx->dmabuf.ignore_events;
++	pthread_mutex_init(&tgt->lock, NULL);
++	dev->private_data = tgt;
++
++	dev->tgt.dev_size = dev->tgt.backing_file_size[0] & ~511UL;
++	p.basic.dev_sectors = dev->tgt.dev_size >> 9;
++	dev->tgt.params = p;
++
++	if (pthread_create(&tgt->event_thread, NULL, dmabuf_event_fn, tgt)) {
++		ublk_err("%s: can't start the event thread\n", __func__);
++		return -ENOMEM;
++	}
++	tgt->event_thread_started = true;
++	return 0;
++}
++
++static void ublk_dmabuf_tgt_deinit(struct ublk_dev *dev)
++{
++	struct dmabuf_tgt *tgt = dev->private_data;
++	int i;
++
++	if (tgt) {
++		/* the device is stopped, so the event thread is not blocked */
++		tgt->stop = true;
++		if (tgt->event_thread_started)
++			pthread_join(tgt->event_thread, NULL);
++		for (i = 0; i < DMABUF_MAX_MAPS; i++)
++			if (tgt->maps[i].id)
++				dmabuf_drop_map(&tgt->maps[i]);
++		free(tgt);
++		dev->private_data = NULL;
++	}
++	backing_file_tgt_deinit(dev);
++}
++
++static void ublk_dmabuf_cmd_line(struct dev_ctx *ctx, int argc, char *argv[])
++{
++	static const struct option longopts[] = {
++		{ "ignore_events", 1, NULL, 0 },
++		{ 0, 0, 0, 0 }
++	};
++	int option_idx, opt;
++
++	ctx->flags |= UBLK_F_DMABUF;
++	ctx->dmabuf.ignore_events = false;
++	while ((opt = getopt_long(argc, argv, "",
++				  longopts, &option_idx)) != -1) {
++		switch (opt) {
++		case 0:
++			if (!strcmp(longopts[option_idx].name, "ignore_events"))
++				ctx->dmabuf.ignore_events = strtol(optarg, NULL, 10);
++		}
++	}
++}
++
++static void ublk_dmabuf_usage(const struct ublk_tgt_ops *ops)
++{
++	printf("\tdmabuf: [--ignore_events 1] backing_file\n");
++}
++
++const struct ublk_tgt_ops dmabuf_tgt_ops = {
++	.name = "dmabuf",
++	.init_tgt = ublk_dmabuf_tgt_init,
++	.deinit_tgt = ublk_dmabuf_tgt_deinit,
++	.queue_io = ublk_dmabuf_queue_io,
++	.parse_cmd_line = ublk_dmabuf_cmd_line,
++	.usage = ublk_dmabuf_usage,
++};
+diff --git a/tools/testing/selftests/ublk/dmabuf_io.c b/tools/testing/selftests/ublk/dmabuf_io.c
+new file mode 100644
+--- /dev/null
++++ b/tools/testing/selftests/ublk/dmabuf_io.c
+@@ -0,0 +1,224 @@
++// SPDX-License-Identifier: GPL-2.0
++
++/*
++ * Client for the ublk dma-buf tests: register a udmabuf with io_uring
++ * against a block device, write and read it with fixed buffer I/O, and
++ * check the data against ordinary reads of the device.
++ */
++
++#define _GNU_SOURCE
++#include <errno.h>
++#include <fcntl.h>
++#include <liburing.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#include <linux/udmabuf.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <sys/syscall.h>
++
++/*
++ * The buffer registration interface for dma-bufs, under private names so
++ * that this builds against a liburing whose headers do not have it yet.
++ */
++#define DIO_RSRC_UPDATE_EXTENDED	(1U << 1)
++#define DIO_REGBUF_TYPE_DMABUF		2
++
++struct dio_regbuf_desc {
++	__u32 type;
++	__u32 flags;
++	__u64 size;
++	__u64 uaddr;
++	__s32 dmabuf_fd;
++	__s32 target_fd;
++	__u64 __resv[6];
++};
++
++struct dio_rsrc_update2 {
++	__u32 offset;
++	__u32 flags;
++	__aligned_u64 data;
++	__aligned_u64 tags;
++	__u32 nr;
++	__u32 resv2;
++};
++
++#define DIO_SIZE	(1U << 20)
++#define DIO_PART_OFF	(128U << 10)
++#define DIO_PART_LEN	(64U << 10)
++
++static int udmabuf_alloc(size_t size, unsigned char **map)
++{
++	struct udmabuf_create create = {
++		.flags = UDMABUF_FLAGS_CLOEXEC,
++		.size = size,
++	};
++	int memfd, dev, fd;
++
++	memfd = memfd_create("dmabuf_io", MFD_ALLOW_SEALING);
++	if (memfd < 0)
++		return -1;
++	if (ftruncate(memfd, size) < 0 ||
++	    fcntl(memfd, F_ADD_SEALS, F_SEAL_SHRINK) < 0)
++		return -1;
++
++	dev = open("/dev/udmabuf", O_RDWR);
++	if (dev < 0)
++		return -1;
++	create.memfd = memfd;
++	fd = ioctl(dev, UDMABUF_CREATE, &create);
++	close(dev);
++	if (fd < 0)
++		return -1;
++
++	*map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, memfd, 0);
++	close(memfd);
++	return *map == MAP_FAILED ? -1 : fd;
++}
++
++static void fill(unsigned char *buf, size_t len, unsigned int seed)
++{
++	size_t i;
++
++	for (i = 0; i < len; i++) {
++		seed = seed * 1103515245 + 12345;
++		buf[i] = seed >> 16;
++	}
++}
++
++/* Fixed buffer I/O on the dma-buf: the address is an offset into it */
++static int fixed_rw(struct io_uring *ring, int fd, int write, __u32 buf_off,
++		    __u32 len, __u64 dev_off)
++{
++	struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
++	struct io_uring_cqe *cqe;
++	int ret;
++
++	if (write)
++		io_uring_prep_write_fixed(sqe, fd, (void *)(unsigned long)buf_off,
++					  len, dev_off, 0);
++	else
++		io_uring_prep_read_fixed(sqe, fd, (void *)(unsigned long)buf_off,
++					 len, dev_off, 0);
++
++	ret = io_uring_submit_and_wait(ring, 1);
++	if (ret < 0)
++		return ret;
++	ret = io_uring_wait_cqe(ring, &cqe);
++	if (ret < 0)
++		return ret;
++	ret = cqe->res;
++	io_uring_cqe_seen(ring, cqe);
++	if (ret >= 0 && (__u32)ret != len)
++		return -EIO;
++	return ret < 0 ? ret : 0;
++}
++
++static int check(const char *what, int ret)
++{
++	if (ret < 0) {
++		fprintf(stderr, "dmabuf_io: %s failed: %s\n", what,
++			strerror(-ret));
++		return 1;
++	}
++	return 0;
++}
++
++int main(int argc, char *argv[])
++{
++	unsigned char *map, *pattern, *plain;
++	struct dio_regbuf_desc desc = {
++		.type = DIO_REGBUF_TYPE_DMABUF,
++	};
++	struct dio_rsrc_update2 up = {
++		.flags = DIO_RSRC_UPDATE_EXTENDED,
++		.data = (unsigned long)&desc,
++		.nr = 1,
++	};
++	struct timespec t0, t1;
++	struct io_uring ring;
++	int fd, dmabuf_fd, ret;
++
++	if (argc != 2) {
++		fprintf(stderr, "usage: %s <block device>\n", argv[0]);
++		return 2;
++	}
++
++	fd = open(argv[1], O_RDWR | O_DIRECT);
++	if (fd < 0) {
++		perror(argv[1]);
++		return 1;
++	}
++
++	dmabuf_fd = udmabuf_alloc(DIO_SIZE, &map);
++	if (dmabuf_fd < 0) {
++		perror("udmabuf");
++		return 1;
++	}
++	pattern = malloc(DIO_SIZE);
++	if (!pattern || posix_memalign((void **)&plain, 4096, DIO_SIZE))
++		return 1;
++
++	if (check("ring setup", io_uring_queue_init(4, &ring, 0)) ||
++	    check("buffer table", io_uring_register_buffers_sparse(&ring, 1)))
++		return 1;
++
++	desc.dmabuf_fd = dmabuf_fd;
++	desc.target_fd = fd;
++	ret = syscall(__NR_io_uring_register, ring.ring_fd,
++		      IORING_REGISTER_BUFFERS_UPDATE, &up, sizeof(up));
++	if (check("dma-buf registration", ret < 0 ? -errno : 0))
++		return 1;
++
++	/* write the dma-buf to the device, and read it back the plain way */
++	fill(pattern, DIO_SIZE, 1);
++	memcpy(map, pattern, DIO_SIZE);
++	if (check("fixed write", fixed_rw(&ring, fd, 1, 0, DIO_SIZE, 0)))
++		return 1;
++	ret = pread(fd, plain, DIO_SIZE, 0);
++	if (ret != DIO_SIZE || memcmp(plain, pattern, DIO_SIZE)) {
++		fprintf(stderr, "dmabuf_io: fixed write: device has other data\n");
++		return 1;
++	}
++
++	/* write the device the plain way, and read it into the dma-buf */
++	fill(pattern, DIO_SIZE, 2);
++	memcpy(plain, pattern, DIO_SIZE);
++	if (pwrite(fd, plain, DIO_SIZE, 0) != DIO_SIZE) {
++		perror("pwrite");
++		return 1;
++	}
++	memset(map, 0, DIO_SIZE);
++	if (check("fixed read", fixed_rw(&ring, fd, 0, 0, DIO_SIZE, 0)))
++		return 1;
++	if (memcmp(map, pattern, DIO_SIZE)) {
++		fprintf(stderr, "dmabuf_io: fixed read: dma-buf has other data\n");
++		return 1;
++	}
++
++	/* a range of the device into the middle of the dma-buf */
++	memset(map, 0, DIO_SIZE);
++	if (check("fixed read of a part",
++		  fixed_rw(&ring, fd, 0, DIO_PART_OFF, DIO_PART_LEN,
++			   DIO_PART_LEN)))
++		return 1;
++	memset(plain, 0, DIO_SIZE);
++	memcpy(plain + DIO_PART_OFF, pattern + DIO_PART_LEN, DIO_PART_LEN);
++	if (memcmp(map, plain, DIO_SIZE)) {
++		fprintf(stderr, "dmabuf_io: fixed read of a part: dma-buf has other data\n");
++		return 1;
++	}
++
++	/* waits for the ublk server to give the dma-buf up */
++	clock_gettime(CLOCK_MONOTONIC, &t0);
++	if (check("unregistration", io_uring_unregister_buffers(&ring)))
++		return 1;
++	clock_gettime(CLOCK_MONOTONIC, &t1);
++	printf("unregister_seconds %ld\n", (long)(t1.tv_sec - t0.tv_sec));
++
++	io_uring_queue_exit(&ring);
++	return 0;
++}
+diff --git a/tools/testing/selftests/ublk/kublk.c b/tools/testing/selftests/ublk/kublk.c
+--- a/tools/testing/selftests/ublk/kublk.c
++++ b/tools/testing/selftests/ublk/kublk.c
+@@ -15,6 +15,7 @@ static const struct ublk_tgt_ops *tgt_ops_list[] = {
+ 	&loop_tgt_ops,
+ 	&stripe_tgt_ops,
+ 	&fault_inject_tgt_ops,
++	&dmabuf_tgt_ops,
+ };
+ 
+ static const struct ublk_tgt_ops *ublk_find_tgt(const char *name)
+@@ -1970,6 +1971,7 @@ static int cmd_dev_get_features(void)
+ 		FEAT_NAME(UBLK_F_BATCH_IO),
+ 		FEAT_NAME(UBLK_F_NO_AUTO_PART_SCAN),
+ 		FEAT_NAME(UBLK_F_SHMEM_ZC),
++		FEAT_NAME(UBLK_F_DMABUF),
+ 	};
+ 	struct ublk_dev *dev;
+ 	__u64 features = 0;
+diff --git a/tools/testing/selftests/ublk/kublk.h b/tools/testing/selftests/ublk/kublk.h
+--- a/tools/testing/selftests/ublk/kublk.h
++++ b/tools/testing/selftests/ublk/kublk.h
+@@ -63,6 +63,11 @@ struct fault_inject_ctx {
+ 	bool die_during_fetch;
+ };
+ 
++struct dmabuf_ctx {
++	/* never answer a revoke event, to get the server killed */
++	bool ignore_events;
++};
++
+ struct dev_ctx {
+ 	char tgt_type[16];
+ 	unsigned long flags;
+@@ -102,6 +107,7 @@ struct dev_ctx {
+ 	union {
+ 		struct stripe_ctx 	stripe;
+ 		struct fault_inject_ctx fault_inject;
++		struct dmabuf_ctx	dmabuf;
+ 	};
+ };
+ 
+@@ -621,6 +627,7 @@ extern const struct ublk_tgt_ops null_tgt_ops;
+ extern const struct ublk_tgt_ops loop_tgt_ops;
+ extern const struct ublk_tgt_ops stripe_tgt_ops;
+ extern const struct ublk_tgt_ops fault_inject_tgt_ops;
++extern const struct ublk_tgt_ops dmabuf_tgt_ops;
+ 
+ void backing_file_tgt_deinit(struct ublk_dev *dev);
+ int backing_file_tgt_init(struct ublk_dev *dev, unsigned int nr_direct);
+diff --git a/tools/testing/selftests/ublk/test_dmabuf_01.sh b/tools/testing/selftests/ublk/test_dmabuf_01.sh
+new file mode 100755
+--- /dev/null
++++ b/tools/testing/selftests/ublk/test_dmabuf_01.sh
+@@ -0,0 +1,48 @@
++#!/bin/bash
++# SPDX-License-Identifier: GPL-2.0
++# Test: dma-buf I/O on a UBLK_F_DMABUF device
++#
++# The client registers a udmabuf against the ublk disk and reads and
++# writes it with fixed buffer I/O. The kublk dmabuf target gets a file
++# descriptor for the dma-buf, maps it and moves the data, and gives the
++# dma-buf up when the client unregisters it.
++
++. "$(cd "$(dirname "$0")" && pwd)"/test_common.sh
++
++ERR_CODE=0
++
++_prep_test "dmabuf" "dma-buf fixed buffer read and write"
++
++if ! _have_feature "DMABUF"; then
++	echo "SKIP: UBLK_F_DMABUF not supported"
++	exit "$UBLK_SKIP_CODE"
++fi
++
++if [ ! -c /dev/udmabuf ]; then
++	echo "SKIP: no /dev/udmabuf"
++	exit "$UBLK_SKIP_CODE"
++fi
++
++_create_backfile 0 16M
++
++dev_id=$(_add_ublk_dev -t dmabuf "${UBLK_BACKFILES[0]}")
++_check_add_dev $TID $?
++
++out=$("$(dirname "$0")"/dmabuf_io /dev/ublkb"${dev_id}")
++ERR_CODE=$?
++echo "$out"
++
++# The server answers the revoke at once
++if [ "$ERR_CODE" -eq 0 ]; then
++	secs=$(echo "$out" | awk '/^unregister_seconds/ {print $2}')
++	[ "${secs:-99}" -lt 5 ] || ERR_CODE=255
++fi
++
++# ... and is still there
++if [ "$ERR_CODE" -eq 0 ]; then
++	[ "$(_get_ublk_dev_state "${dev_id}")" = "LIVE" ] || ERR_CODE=255
++fi
++
++_cleanup_test
++
++_show_result $TID $ERR_CODE
+diff --git a/tools/testing/selftests/ublk/test_dmabuf_02.sh b/tools/testing/selftests/ublk/test_dmabuf_02.sh
+new file mode 100755
+--- /dev/null
++++ b/tools/testing/selftests/ublk/test_dmabuf_02.sh
+@@ -0,0 +1,49 @@
++#!/bin/bash
++# SPDX-License-Identifier: GPL-2.0
++# Test: a ublk server that does not answer a dma-buf revoke is killed
++#
++# The kublk dmabuf target is told to ignore revoke events. The client's
++# unregistration of its dma-buf then has to wait for the driver's timeout,
++# after which the server is killed and the unregistration goes through.
++
++. "$(cd "$(dirname "$0")" && pwd)"/test_common.sh
++
++ERR_CODE=0
++
++_prep_test "dmabuf" "dma-buf revoke timeout kills the server"
++
++if ! _have_feature "DMABUF"; then
++	echo "SKIP: UBLK_F_DMABUF not supported"
++	exit "$UBLK_SKIP_CODE"
++fi
++
++if [ ! -c /dev/udmabuf ]; then
++	echo "SKIP: no /dev/udmabuf"
++	exit "$UBLK_SKIP_CODE"
++fi
++
++_create_backfile 0 16M
++
++dev_id=$(_add_ublk_dev -t dmabuf --ignore_events 1 "${UBLK_BACKFILES[0]}")
++_check_add_dev $TID $?
++
++daemon_pid=$(_get_ublk_daemon_pid "${dev_id}")
++
++out=$("$(dirname "$0")"/dmabuf_io /dev/ublkb"${dev_id}")
++ERR_CODE=$?
++echo "$out"
++
++# The unregistration waited for the timeout
++if [ "$ERR_CODE" -eq 0 ]; then
++	secs=$(echo "$out" | awk '/^unregister_seconds/ {print $2}')
++	[ "${secs:-0}" -ge 25 ] || ERR_CODE=255
++fi
++
++# ... and the server is gone
++if [ "$ERR_CODE" -eq 0 ] && kill -0 "$daemon_pid" 2> /dev/null; then
++	ERR_CODE=255
++fi
++
++_cleanup_test
++
++_show_result $TID $ERR_CODE
+-- 
+2.53.0
+

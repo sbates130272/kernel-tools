@@ -1,8 +1,10 @@
 # dma-buf I/O for ublk
 
-Status: **one RFC patch, compile tested only.** It has not been run, and no
-ublk server uses it yet. It is not part of the kernel the `golden-kernel`
-workflow builds.
+Status: **two RFC patches, run once in a VM.** The selftests of the second
+patch pass on a kernel with KASAN and lockdep and a udmabuf. No real server
+(SPDK, an RDMA backend) uses it yet, and no exporter has moved a buffer
+under it. It is not part of the kernel the `golden-kernel` workflow builds;
+that workflow tests it on that kernel as a module, see Testing.
 
 The goal: let an application register a dma-buf (GPU VRAM for one) with
 io_uring against a ublk block device, as it can today against a raw NVMe
@@ -18,8 +20,9 @@ and which range.
 | Patch | What it does |
 | --- | --- |
 | `0001-ublk-let-a-server-opt-in-to-dma-buf-I-O.patch` | `UBLK_F_DMABUF`, `UBLK_IO_F_DMABUF`, and the control commands `UBLK_U_CMD_GET_DMABUF_FD`, `UBLK_U_CMD_PUT_DMABUF`, `UBLK_U_CMD_WAIT_DMABUF_EVENT` |
+| `0002-selftests-ublk-add-a-dma-buf-target-and-tests.patch` | A `kublk` target that plays such a server with `mmap()` and a backing file, a client (`dmabuf_io`), and two tests |
 
-It applies on `v7.2.6` plus `patches/dmabuf-72x-backport` (series version
+They apply in order on `v7.2.6` plus `patches/dmabuf-72x-backport` (series version
 4): `git apply --index` after that series.
 
 Everything below was checked against `v7.2.6` plus
@@ -209,18 +212,68 @@ An earlier idea, forwarding the registration to a kernel block device named
 by the server and handing each request to the server as a derived io_uring
 buffer, was dropped: the device in mind is not a kernel block device.
 
-## Testing, none done yet
+## Testing
 
-- The kernel's ublk selftests (`tools/testing/selftests/ublk/`) have a
-  server (`kublk`). A target that sets `UBLK_F_DMABUF`, fetches the file
-  descriptor, maps it with `mmap()` and answers events would exercise the
-  driver with a udmabuf and no special hardware. A udmabuf never moves, so
-  the move event needs a GPU buffer and memory pressure, or a test
-  exporter.
-- A real run needs a server with an RDMA backend and two hosts or guests.
+The second patch adds a `dmabuf` target to `kublk`, the server of the
+kernel's ublk selftests (`tools/testing/selftests/ublk/`). It sets
+`UBLK_F_DMABUF`, fetches the file descriptor, maps it with `mmap()`,
+serves requests by `pread()` and `pwrite()` between the mapping and a
+backing file, and answers events. `dmabuf_io` is the client: it registers
+a udmabuf against the ublk disk and compares data written and read through
+it with plain I/O on the same disk.
+
+| Test | What it checks |
+| --- | --- |
+| `test_dmabuf_01.sh` | Fixed read and write on the dma-buf carry the right data, at an offset too; unregistration is answered at once; the device is still live |
+| `test_dmabuf_02.sh` | A server started with `--ignore_events 1` never answers; unregistration returns after the 30 second timeout and the server has been killed |
+
+Run on 2026-12-08: v7.2.6 plus series version 4 plus both patches, with
+`KASAN`, `PROVE_LOCKING` and `DEBUG_ATOMIC_SLEEP`, in a QEMU/KVM guest with
+four CPUs. Both pass (unregistration in 0 and 30 seconds), `test_null_01.sh`
+still passes, and the kernel log has no report.
+
+The tests need the patched kernel, so a container alone cannot run them:
+it shares the host's kernel. A VM can, and QEMU runs in a container that is
+given `/dev/kvm`. The run above booted the built `bzImage` directly, with
+the host's root file system over 9p read-only and a script as `init`.
+
+### In CI
+
+The `ublk-test` job of the `golden-kernel` workflow runs the tests on
+every kernel that workflow builds or tests, and on a change to this
+directory. No second kernel is built. The patches change one module, so
+`scripts/build-ublk-dmabuf-test.sh` builds `ublk_drv.ko` from the patched
+source against the kernel's headers package, and `kublk` and `dmabuf_io`
+linked statically. `qemu-tool-action` boots a guest on the kernel's
+packages; the guest loads that module in place of the kernel's own and
+runs `test_dmabuf_01.sh` and `test_dmabuf_02.sh`, and `test_null_01.sh`,
+`test_loop_01.sh` and `test_stripe_01.sh` as a check on what was there
+before. A dma-buf test that skips, or a warning in the kernel log, fails
+the job. The golden kernel has no KASAN or lockdep, so the run above is
+still the one that had them.
+
+The script was tried against the packages CI built for `7.2.6-dmabuf4`
+and builds both. The job itself has not run yet.
+
+The same by hand, in an `ubuntu:26.04` container with `liburing-dev` and
+the kernel build tools, then `sudo ./run.sh` in a guest on that kernel:
+
+```bash
+scripts/build-ublk-dmabuf-test.sh --kernel-tar linux-7.2.6-dmabuf4-*.tar \
+    --work /tmp/ublk-work --out ublk-test
+```
+
+### Not covered
+
+- A move started by the exporter. A udmabuf never moves; that needs a GPU
+  buffer and memory pressure, or a test exporter.
+- A server that maps for a device. That needs a server with an RDMA
+  backend and two hosts or guests, or one that drives NVMe through vfio.
 - `userspace/amdgpu-dmabuf-io/test_p2p_io` against the ublk disk, with the
   udmabuf and GPU buffers, as the `golden-kernel` VM test does for the raw
   namespace and XFS.
+- The rest of the ublk selftests on this kernel, and a server that exits
+  or is killed while it holds a dma-buf.
 
 ## Where this came from
 

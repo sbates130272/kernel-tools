@@ -463,3 +463,12 @@ unregistration
 PID
 SIGKILL
 unreaped
+CPUs
+KASAN
+KVM
+bzImage
+kvm
+lockdep
+pread
+pwrite
+selftest

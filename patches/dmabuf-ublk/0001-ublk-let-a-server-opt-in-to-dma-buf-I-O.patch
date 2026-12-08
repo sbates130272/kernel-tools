@@ -1,7 +1,7 @@
 From c52e43a8e3f9eaf650bd7cff7ac1799d4c4160ce Mon Sep 17 00:00:00 2001
 From: Stephen Bates <sbates@raithlin.com>
-Date: Tue, 08 Dec 2026 14:52:19 -0600
-Subject: [RFC PATCH] ublk: let a server opt in to dma-buf I/O
+Date: Tue, 08 Dec 2026 16:08:38 -0600
+Subject: [RFC PATCH 1/2] ublk: let a server opt in to dma-buf I/O
 
 A dma-buf can be registered with io_uring against a block device and used
 for reads and writes. The request for such a buffer has no pages, only a
