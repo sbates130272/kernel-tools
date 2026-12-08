@@ -1,13 +1,26 @@
-# dma-buf I/O for ublk: design note
+# dma-buf I/O for ublk
 
-Status: **a note, no patches.** Nothing here has been implemented, built or
-reviewed. The design in "A possible design" is a proposal written on
-2026-12-08 from reading the code; treat it as a starting point.
+Status: **one RFC patch, compile tested only.** It has not been run, and no
+ublk server uses it yet. It is not part of the kernel the `golden-kernel`
+workflow builds.
 
 The goal: let an application register a dma-buf (GPU VRAM for one) with
 io_uring against a ublk block device, as it can today against a raw NVMe
 namespace, and have the data move between the buffer and the storage behind
 the ublk server with no copy through the CPU.
+
+The case in mind is a server whose backend is a device it drives itself
+from userspace, an RDMA NIC or an NVMe device passed into the process. The
+server says at device creation that it can do DMA to a dma-buf
+(`UBLK_F_DMABUF`); the kernel driver then only has to tell it which dma-buf
+and which range.
+
+| Patch | What it does |
+| --- | --- |
+| `0001-ublk-let-a-server-opt-in-to-dma-buf-I-O.patch` | `UBLK_F_DMABUF`, `UBLK_IO_F_DMABUF`, and the control commands `UBLK_U_CMD_GET_DMABUF_FD`, `UBLK_U_CMD_PUT_DMABUF`, `UBLK_U_CMD_WAIT_DMABUF_EVENT` |
+
+It applies on `v7.2.6` plus `patches/dmabuf-72x-backport` (series version
+4): `git apply --index` after that series.
 
 Everything below was checked against `v7.2.6` plus
 `patches/dmabuf-72x-backport` (series version 4).
@@ -70,63 +83,141 @@ The same problem exists for every stacking driver. `nvme-multipath` and
 device-mapper have no `init_dma_buf_io_ctx` either, and the upstream series
 has not addressed stacking.
 
-## A possible design
+## The design in the patch
 
-Forward the registration to the device behind the server, and hand the
-request to the server as a dma-buf registered buffer it can use on that
-device.
+The DMA engine is the server's device. The driver does not map the dma-buf;
+it names it, and keeps the server in step with the exporter.
 
-1. **A backing device.** The server names one block device as the target
-   for dma-buf I/O, with a new control command or device parameter and a
-   new feature flag. Only devices that allow it (zero copy or auto buffer
-   registration, no copy mode) can set it.
-2. **Registration.** `ub_fops.init_dma_buf_io_ctx` forwards to the backing
-   device with `bdev_init_dma_buf_io_ctx()`. The attachment and the map
-   belong to the backing device; ublk owns nothing but the forwarding and
-   holds a reference on the backing device while contexts exist.
-3. **Requests.** `ublk_queue_rq()` accepts a `REQ_DMABUF` request only on
-   such a device, and every path that walks pages refuses one.
-4. **Handing it to the server.** A new io_uring helper beside
-   `io_buffer_register_bvec()` registers a request's range of the dma-buf
-   in the server's ring: a dma-buf typed buffer that shares the request's
-   map, limited to the request's offset and length. The server issues
-   `READ_FIXED` / `WRITE_FIXED` on the backing device with it, at whatever
-   LBA it chooses.
-5. **Lifetime.** The request holds its map reference until the server
-   completes it, so an exporter that moves the buffer waits on the server.
+1. **Opt in.** The server sets `UBLK_F_DMABUF` in `UBLK_U_CMD_ADD_DEV`.
+   Without it nothing changes: registration against the disk fails with
+   `-EOPNOTSUPP`. The flag is refused for unprivileged devices and with
+   `UBLK_F_NEED_GET_DATA`.
+2. **Registration.** `ub_fops.init_dma_buf_io_ctx` gives the dma-buf an id
+   and keeps it in an xarray. The `dma_buf_io_ops.map()` it supplies maps
+   nothing; the map only carries the reference count the block layer and
+   io_uring use.
+3. **Requests.** A request on a dma-buf sets `UBLK_IO_F_DMABUF` in
+   `ublksrv_io_desc.op_flags`, and `addr` is the id in the upper 32 bits
+   and the byte offset in the dma-buf in the lower 32
+   (`ublk_dmabuf_id()`, `ublk_dmabuf_offset()`). The length is
+   `nr_sectors`. This follows `UBLK_F_SHMEM_ZC`, which encodes a buffer
+   index and offset the same way.
+4. **Getting the buffer.** For an id it does not hold, the server sends
+   `UBLK_U_CMD_GET_DMABUF_FD` and gets a dma-buf file descriptor. It maps
+   the dma-buf for its device and keeps the mapping for later requests.
+   From then on the server *holds* the dma-buf.
+5. **A buffer that moves.** The driver attaches to the dma-buf, with the
+   ublk char device standing for the server, only to get the exporter's
+   `invalidate_mappings` callback (the old `move_notify`). In it the
+   driver:
+   - waits for the requests in flight on the buffer
+     (`dma_buf_io_invalidate_mappings()`); new ones wait on the
+     reservation lock;
+   - completes the server's pending `UBLK_U_CMD_WAIT_DMABUF_EVENT` with
+     the id;
+   - waits until the server has taken the buffer out of its device and
+     sent `UBLK_U_CMD_PUT_DMABUF`.
 
-Open questions, none answered:
+   Only then does the exporter move the buffer. The next request carries
+   the same id, and the server gets and maps it again.
+6. **Unregistration.** The same event, with `UBLK_DMABUF_EVENT_GONE` set,
+   when the application unregisters the buffer. The unregistration waits
+   for the server's `UBLK_U_CMD_PUT_DMABUF`.
+7. **A server that does not answer.** nvme bounds the same wait with its
+   request timeout and a controller reset. Here the reset is `SIGKILL`:
+   - 30 seconds without `UBLK_U_CMD_PUT_DMABUF` and the server is killed;
+   - a request on a dma-buf that times out while the exporter is waiting
+     for it gets the server killed too (`ublk_timeout()`, which already
+     does this for unprivileged devices).
 
-- **The tag.** io_uring checks a buffer's tag against the file on every
-  I/O. The application's buffer must match the ublk disk and the server's
-  derived buffer must match the backing device, so one context needs two
-  identities or the derived buffer needs its own.
-- **One device only.** A map is for one device. A server that stripes or
-  mirrors needs a context per backing device, which is the device-mapper
-  problem.
-- **The server cannot touch the data.** Remapping offsets is fine (a
-  partition, a simple volume). Anything that reads or changes the data
-  (compression, encryption, checksums, a network backend) cannot use this.
-- **Trust.** The server is given a buffer over memory the application
-  chose. It only gets the request's range, but that is still a new thing
-  for an unprivileged ublk server to hold.
-- **Recovery.** What happens to maps and in-flight requests when the server
-  dies and ublk's user recovery replaces it.
+   What the server holds is dropped once its process has exited, not when
+   it closes the char device: by then the kernel has closed the vfio
+   container or memory regions the process had.
+8. **Everything that walks pages** skips or refuses a dma-buf request: the
+   copy on dispatch and completion, user copy, `UBLK_U_IO_REGISTER_IO_BUF`
+   and auto buffer registration. Other requests on the device are handled
+   in whatever mode the device uses.
+9. **Teardown.** When the disk is deleted, what the server holds is
+   revoked as in 6, then every registration is ended
+   (`dma_buf_io_detach()`, `dma_buf_detach()`), as nvme does when a
+   controller is removed. A server should give up its dma-bufs before
+   `UBLK_U_CMD_STOP_DEV`. The application's buffer stays registered with
+   io_uring but I/O on it fails.
+
+No change to the dma-buf, block or io_uring code was needed.
+
+## What the server does with the file descriptor
+
+Both from reading the code; neither has been run.
+
+- **RDMA NIC.** `ibv_reg_dmabuf_mr()`. The RDMA core takes its own
+  attachment and follows the exporter itself, so on a move event the
+  server only has to answer; on a gone event it deregisters.
+- **NVMe behind vfio (SPDK style).** `mmap()` the dma-buf, then
+  `VFIO_IOMMU_MAP_DMA` the mapping into the device's container. amdgpu
+  dma-bufs can be mapped (`drm_gem_dmabuf_mmap`), VRAM as a
+  `VM_PFNMAP` mapping of the BAR, and vfio type1 accepts such a mapping
+  (`follow_fault_pfn()` in `drivers/vfio/vfio_iommu_type1.c`). The IOVA
+  plus the request's offset goes in the NVMe command. That mapping holds
+  no attachment of its own, which is what the move event is for: the
+  server answers it with `VFIO_IOMMU_UNMAP_DMA`.
+  - The buffer has to be in the CPU-visible part of VRAM.
+  - This is the legacy vfio container. iommufd's own interface refuses
+    `VM_PFNMAP` memory and maps a dma-buf only if vfio-pci exported it
+    (`iopt_map_dmabuf()` in `drivers/iommu/iommufd/pages.c`).
+
+While it handles a move, the server must not do anything that takes the
+dma-buf's reservation lock, which the exporter is holding: no new mapping
+of the buffer and no detach.
+
+## Open questions
+
+- **An exporter waits on userspace.** `invalidate_mappings` runs with the
+  reservation lock held and blocks until a process answers or has been
+  killed and has exited: 30 seconds plus the exit in the worst case.
+  Bounded, but expect it to be the first objection upstream.
+- **Killing a privileged server.** New for ublk, which today lets a
+  privileged server take as long as it likes.
+- **Mappings that leave the process.** The holds belong to one process.
+  If the server passes its vfio container to another process, the mapping
+  outlives the exit the driver waits for.
+- **An unreaped server.** The driver treats the process as gone once it is
+  a zombie with no other threads. Not tried against a server whose parent
+  never reaps it, or one in a different PID namespace.
+- **A move the server has not been told of.** If the server asks for the
+  file descriptor while the exporter is already moving the buffer, the
+  server's mapping call has to wait on the reservation lock to be
+  correct. `mmap()` faults and RDMA registration do; a device mapping
+  that did not would see the old location.
+- **The attachment's device.** The ublk char device is not a DMA device.
+  Nothing is mapped through the attachment, but an exporter may look at
+  it; amdgpu only uses it to decide on peer-to-peer at map time.
+- **Trust.** The server gets a file descriptor for the whole of a buffer
+  another process chose, not just the range of a request. Hence privileged
+  devices only.
+- **The server cannot touch the data** unless its device can. Compression,
+  encryption and checksums in the server are out.
+- **User recovery.** A new server holds nothing and asks for each id as it
+  meets it, which should be enough; not tried.
+- **Requests the server cannot serve.** If mapping fails the server can
+  only fail the request. There is no fallback to a copy, as there are no
+  pages.
 - **Whether upstream has something in flight.** The lists cannot be
-  searched from here; ask on linux-block or io-uring before writing code.
+  searched from here; ask on linux-block or io-uring before posting.
 
-A design where ublk imports the dma-buf itself and gives the server a CPU
-mapping is not worth pursuing: it copies, and it does not work for memory
-with no CPU mapping.
+An earlier idea, forwarding the registration to a kernel block device named
+by the server and handing each request to the server as a derived io_uring
+buffer, was dropped: the device in mind is not a kernel block device.
 
-## Testing, when there is something to test
+## Testing, none done yet
 
-- Build with `scripts/build-golden-kernel.sh`; keep the patches in this
-  directory, outside `patches/dmabuf-72x-backport`, until the VM test
-  covers them.
 - The kernel's ublk selftests (`tools/testing/selftests/ublk/`) have a
-  server (`kublk`) with a file backed target and zero copy support; that is the
-  natural place for a dma-buf mode.
+  server (`kublk`). A target that sets `UBLK_F_DMABUF`, fetches the file
+  descriptor, maps it with `mmap()` and answers events would exercise the
+  driver with a udmabuf and no special hardware. A udmabuf never moves, so
+  the move event needs a GPU buffer and memory pressure, or a test
+  exporter.
+- A real run needs a server with an RDMA backend and two hosts or guests.
 - `userspace/amdgpu-dmabuf-io/test_p2p_io` against the ublk disk, with the
   udmabuf and GPU buffers, as the `golden-kernel` VM test does for the raw
   namespace and XFS.
