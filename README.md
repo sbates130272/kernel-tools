@@ -12,11 +12,12 @@
 [![Docker Fast Build AMDGPU](https://github.com/sbates130272/kernel-tools/actions/workflows/docker-fast-build-amdgpu-test.yml/badge.svg)](https://github.com/sbates130272/kernel-tools/actions/workflows/docker-fast-build-amdgpu-test.yml)
 [![Init Update](https://github.com/sbates130272/kernel-tools/actions/workflows/init-update-test.yml/badge.svg)](https://github.com/sbates130272/kernel-tools/actions/workflows/init-update-test.yml)
 [![Release](https://github.com/sbates130272/kernel-tools/actions/workflows/kernel-tools-release.yml/badge.svg)](https://github.com/sbates130272/kernel-tools/actions/workflows/kernel-tools-release.yml)
-[![Golden kernel and P2P VM test](https://github.com/sbates130272/kernel-tools/actions/workflows/golden-kernel.yml/badge.svg)](https://github.com/sbates130272/kernel-tools/actions/workflows/golden-kernel.yml)
+[![Golden kernel, P2P and ublk VM tests](https://github.com/sbates130272/kernel-tools/actions/workflows/golden-kernel.yml/badge.svg)](https://github.com/sbates130272/kernel-tools/actions/workflows/golden-kernel.yml)
 [![Golden kernel](https://img.shields.io/docker/v/sbates130272/batesste-ci-images-linux-golden-kernel?sort=date&logo=docker&label=golden%20kernel)](https://hub.docker.com/r/sbates130272/batesste-ci-images-linux-golden-kernel/tags)
 [![KNOD](https://img.shields.io/badge/KNOD-RFC%20v1-orange.svg)](https://lore.kernel.org/dri-devel/20260719175857.4071636-1-ap420073@gmail.com/)
 [![io_uring DMA-BUF](https://img.shields.io/badge/io__uring%20DMA--BUF-v11%20for--next-green.svg)](https://github.com/anuj7781/linux-kernel/tree/anuj/fs-dmabuf-rfc-v11-desc-v2)
 [![amdgpu no-large-BAR](https://img.shields.io/badge/amdgpu-no--large--BAR-blue.svg)](patches/amdgpu-no-large-bar/README.md)
+[![ublk DMA-BUF](https://img.shields.io/badge/ublk%20DMA--BUF-RFC-orange.svg)](patches/dmabuf-ublk/README.md)
 
 A collection of Linux kernel development tools, exposed as a single
 installable Python CLI: `ktool`. Covers cross-architecture kernel builds,
@@ -147,7 +148,7 @@ The conventional workspace alongside this repo:
 - **`src/`** — Linux kernel source tree (initialise with `ktool init-update`)
 - **`useful-configs/`** — kernel `.config` fragments for common targets
 - **`config-scripts/`** — kernel configuration fragments applied by `build-remote`
-- **`patches/`** — patch series (p2pdma, amdgpu-no-large-bar, dmabuf-72x-backport, knod)
+- **`patches/`** — patch series (p2pdma, amdgpu-no-large-bar, dmabuf-72x-backport, dmabuf-nvme-rdma, dmabuf-ublk, knod)
 - **`configs/`** — personal configs (not tracked)
 - **`debs/`** — built `.deb` output (not tracked)
 
@@ -191,6 +192,11 @@ Patch series live under `patches/`:
 - **`amdgpu-no-large-bar/`** — amdgpu no-large-BAR hipfile patches for G4an
   and similar systems without resizable BAR support
 - **`dmabuf-72x-backport/`** — io\_uring DMA-BUF v11 backport onto v7.2.x stable
+- **`dmabuf-nvme-rdma/`** — backport of the upstream RFC for dma-buf I/O on
+  NVMe over RDMA; applies on the series above, not built into the golden kernel
+- **`dmabuf-ublk/`** — RFC for dma-buf I/O on ublk, where the server drives
+  the DMA-capable device from userspace, with `kublk` selftests that the
+  `golden-kernel` workflow runs in a VM
 - **`knod/`** — Taehee Yoo's KNOD in-kernel network offload RFC patches
 
 ## Release process

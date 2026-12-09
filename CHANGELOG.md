@@ -52,6 +52,18 @@ All notable changes to this project will be documented in this file.
   included, and ext4 files work. Compile tested; no version 4 kernel has
   been built or run yet.
 
+- **`patches/dmabuf-ublk`** — an RFC patch and design note for dma-buf I/O
+  on ublk. A server whose backend is a device it drives from userspace (an
+  RDMA NIC) sets `UBLK_F_DMABUF`; a request on a registered dma-buf then
+  carries a dma-buf id and offset, and `UBLK_U_CMD_GET_DMABUF_FD` gives the
+  server a file descriptor to map for its device. The exporter's notice
+  that a buffer is moving is passed to the server, and waits for it.
+  A second patch adds a `kublk` selftest target and two tests, which pass
+  in a QEMU/KVM guest with KASAN and lockdep. The `golden-kernel` workflow
+  runs them in a new `ublk-test` job, on the kernel it built, with
+  `ublk_drv` rebuilt from the patched source as a module
+  (`scripts/build-ublk-dmabuf-test.sh`). Not part of the kernel the `golden-kernel` workflow builds.
+
 ### Changed
 
 - **VM-based P2P tests** — moved from `dmabuf-vm-test.yml` to a `vm-test` job

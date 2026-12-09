@@ -1,0 +1,1068 @@
+From c52e43a8e3f9eaf650bd7cff7ac1799d4c4160ce Mon Sep 17 00:00:00 2001
+From: Stephen Bates <sbates@raithlin.com>
+Date: Tue, 08 Dec 2026 16:08:38 -0600
+Subject: [RFC PATCH 1/2] ublk: let a server opt in to dma-buf I/O
+
+A dma-buf can be registered with io_uring against a block device and used
+for reads and writes. The request for such a buffer has no pages, only a
+dma_buf_io_map and a byte range, and the driver is expected to have
+attached the dma-buf to its DMA device. ublk's DMA device, if it has one,
+is in the server: an RDMA NIC, or an NVMe device behind vfio, driven from
+userspace. And all of ublk's data paths (copy, user copy, io_uring buffer
+registration) walk pages. So a dma-buf cannot be registered against a
+ublk disk today.
+
+Add UBLK_F_DMABUF, with which a server says its device can do DMA to a
+dma-buf. The driver then does not need to touch the buffer. It tells the
+server which dma-buf and which range, and keeps the server in step with
+the exporter:
+
+- ->init_dma_buf_io_ctx succeeds and gives the dma-buf a per-device id.
+  The driver does not map the dma-buf; its dma_buf_io_map carries nothing
+  but the reference count the block layer needs.
+- A request on a dma-buf sets UBLK_IO_F_DMABUF in the I/O descriptor and
+  encodes the id and the byte offset in addr, in the way UBLK_F_SHMEM_ZC
+  encodes a buffer index and offset.
+- UBLK_U_CMD_GET_DMABUF_FD returns a file descriptor for an id, which the
+  server maps for its device (ibv_reg_dmabuf_mr(), or mmap() and
+  VFIO_IOMMU_MAP_DMA) and keeps for later requests. The server now holds
+  the dma-buf.
+- The driver attaches to the dma-buf with the ublk char device, for
+  ->invalidate_mappings() only. When the exporter is about to move the
+  buffer the driver waits for the requests in flight
+  (dma_buf_io_invalidate_mappings()), completes the server's
+  UBLK_U_CMD_WAIT_DMABUF_EVENT with the id, and waits until the server
+  has taken the buffer out of its device and sent UBLK_U_CMD_PUT_DMABUF.
+  The same is done when the client unregisters the dma-buf.
+- The copy, user copy, zero copy and auto buffer registration paths skip
+  or refuse a dma-buf request.
+
+A server that does not answer is handled the way nvme handles a
+controller that does not, with a timeout and a reset. Here the reset is
+SIGKILL: after 30 seconds without UBLK_U_CMD_PUT_DMABUF, or when a request
+on a dma-buf times out while its exporter waits for it, the server is
+killed. Its holds are dropped once the process has exited, at which point
+the kernel has closed what the process mapped the dma-bufs with; closing
+the char device alone does not drop them.
+
+When the disk is deleted, what the server holds is revoked in the same
+way and then every registration is ended, as nvme does when a controller
+is removed.
+
+The flag is refused for unprivileged devices, as the server is handed a
+buffer of another process, and with UBLK_F_NEED_GET_DATA.
+
+Open: an exporter waits on a userspace process with the reservation lock
+held, now for a bounded time. A mapping the server has passed to another
+process outlives the server.
+
+Compile tested only.
+
+Signed-off-by: Stephen Bates <sbates@raithlin.com>
+---
+ Documentation/block/ublk.rst  |  80 ++++++
+ drivers/block/ublk_drv.c      | 615 +++++++++++++++++++++++++++++++++++++++--
+ include/uapi/linux/ublk_cmd.h |  85 ++++++
+ 3 files changed, 763 insertions(+), 17 deletions(-)
+
+diff --git a/Documentation/block/ublk.rst b/Documentation/block/ublk.rst
+--- a/Documentation/block/ublk.rst
++++ b/Documentation/block/ublk.rst
+@@ -604,6 +604,86 @@ Control Commands
+   buffer index. Unpins pages and removes PFN entries from the lookup
+   tree.
+ 
++dma-buf I/O (UBLK_F_DMABUF)
++---------------------------
++
++A client can register a dma-buf with io_uring against a block device and
++issue reads and writes on ranges of it. Such a request has no pages, so
++none of the modes above can carry it. ``UBLK_F_DMABUF`` is how a server
++says it can handle one: its backend is a device it drives itself from
++userspace, such as an RDMA NIC, that can do DMA to the dma-buf.
++
++Without the flag a dma-buf cannot be registered against the ublk device.
++With it:
++
++1. The driver gives each registered dma-buf an id. It does not attach to
++   or map the dma-buf.
++
++2. A request on the dma-buf has ``UBLK_IO_F_DMABUF`` set in the I/O
++   descriptor, with the id and the byte offset in ``addr``::
++
++     if (iod->op_flags & UBLK_IO_F_DMABUF) {
++         id     = ublk_dmabuf_id(iod->addr);
++         offset = ublk_dmabuf_offset(iod->addr);
++         len    = iod->nr_sectors << 9;
++     }
++
++3. For an id it does not hold, the server sends
++   ``UBLK_U_CMD_GET_DMABUF_FD`` with the id in ``ctrl_cmd.data[0]`` and
++   gets a dma-buf file descriptor. It maps the dma-buf for its device,
++   for example with ``ibv_reg_dmabuf_mr()``, or with ``mmap()`` and
++   ``VFIO_IOMMU_MAP_DMA`` for a device behind vfio, and keeps the mapping
++   for later requests with the same id.
++
++4. The server's device moves the data, and the server completes the
++   request as usual.
++
++Other requests on the device are handled in whatever mode the device
++uses. Requests with ``UBLK_IO_F_DMABUF`` are refused by the copy, user
++copy and buffer registration paths.
++
++Revoke events
++~~~~~~~~~~~~~
++
++The exporter of a dma-buf may move the buffer, and the client may
++unregister it. The driver attaches to the dma-buf on the server's behalf
++to be told of the first, and passes both on. A server must keep one
++``UBLK_U_CMD_WAIT_DMABUF_EVENT`` command pending while the device is
++started. It completes with the id of a dma-buf the server holds, with
++``UBLK_DMABUF_EVENT_GONE`` set if the dma-buf was unregistered.
++
++At that point no request on the dma-buf is with the server and none will
++be issued. The server removes the dma-buf from its device, then sends
++``UBLK_U_CMD_PUT_DMABUF`` with the id. The exporter, or the client's
++unregistration, waits for that command. If the dma-buf was only moved,
++the next request on it carries the same id and the server sends
++``UBLK_U_CMD_GET_DMABUF_FD`` again and maps it again.
++
++While it handles a move the server must not do anything that takes the
++dma-buf's reservation lock, which the exporter holds: no new mapping of
++the dma-buf, and no detach. A mapping that follows the exporter by
++itself, such as an RDMA memory region, can stay in place over a move.
++
++A server that does not answer within 30 seconds is killed, as is one that
++sits on a request for a dma-buf its exporter is waiting to move for longer
++than the request timeout. What the server holds is dropped once its
++process has exited.
++
++When the device is stopped, every dma-buf the server holds is revoked in
++the same way, so a server should give up its dma-bufs before it sends
++``UBLK_U_CMD_STOP_DEV``.
++
++Limitations:
++
++- Privileged devices only: the server is given a file descriptor for a
++  buffer of another process. Not available with ``UBLK_F_NEED_GET_DATA``.
++- The server cannot read or change the data unless its device can.
++- An exporter waits on a userspace process while it holds the dma-buf's
++  reservation lock, for up to the timeout above and the time the process
++  takes to exit.
++- All holds belong to one server process. If it passes what it mapped a
++  dma-buf with to another process, the mapping outlives its exit.
++
+ References
+ ==========
+ 
+diff --git a/drivers/block/ublk_drv.c b/drivers/block/ublk_drv.c
+--- a/drivers/block/ublk_drv.c
++++ b/drivers/block/ublk_drv.c
+@@ -48,6 +48,7 @@
+ #include <linux/blk-integrity.h>
+ #include <linux/maple_tree.h>
+ #include <linux/xarray.h>
++#include <linux/dma-buf-io.h>
+ #include <uapi/linux/fs.h>
+ #include <uapi/linux/ublk_cmd.h>
+ 
+@@ -62,6 +63,9 @@
+ #define UBLK_CMD_TRY_STOP_DEV	_IOC_NR(UBLK_U_CMD_TRY_STOP_DEV)
+ #define UBLK_CMD_REG_BUF	_IOC_NR(UBLK_U_CMD_REG_BUF)
+ #define UBLK_CMD_UNREG_BUF	_IOC_NR(UBLK_U_CMD_UNREG_BUF)
++#define UBLK_CMD_GET_DMABUF_FD	_IOC_NR(UBLK_U_CMD_GET_DMABUF_FD)
++#define UBLK_CMD_PUT_DMABUF	_IOC_NR(UBLK_U_CMD_PUT_DMABUF)
++#define UBLK_CMD_WAIT_DMABUF_EVENT _IOC_NR(UBLK_U_CMD_WAIT_DMABUF_EVENT)
+ 
+ /* Default max shmem buffer size: 4GB (may be increased in future) */
+ #define UBLK_SHMEM_BUF_SIZE_MAX	(1ULL << 32)
+@@ -89,7 +93,8 @@
+ 		| UBLK_F_SAFE_STOP_DEV \
+ 		| UBLK_F_BATCH_IO \
+ 		| UBLK_F_NO_AUTO_PART_SCAN \
+-		| UBLK_F_SHMEM_ZC)
++		| UBLK_F_SHMEM_ZC \
++		| (IS_ENABLED(CONFIG_DMA_SHARED_BUFFER) ? UBLK_F_DMABUF : 0))
+ 
+ #define UBLK_F_ALL_RECOVERY_FLAGS (UBLK_F_USER_RECOVERY \
+ 		| UBLK_F_USER_RECOVERY_REISSUE \
+@@ -341,6 +346,18 @@ struct ublk_device {
+ 	struct maple_tree	buf_tree;
+ 	struct ida		buf_ida;
+ 
++	/* registered dma-bufs, protected by ublk_dmabuf_mutex */
++	struct xarray		dmabufs;
++	u32			dmabuf_next_id;
++	/* which dma-bufs the server holds, and their pending revokes */
++	spinlock_t		dmabuf_lock;
++	struct list_head	dmabuf_revokes;
++	wait_queue_head_t	dmabuf_wq;
++	unsigned int		dmabuf_nr_held;
++	struct pid		*dmabuf_srv;	/* the process with the holds */
++	atomic_t		dmabuf_draining;
++	struct delayed_work	dmabuf_exit_work;
++
+ 	struct ublk_queue       *queues[];
+ };
+ 
+@@ -355,6 +372,10 @@ static void ublk_stop_dev_unlocked(struct ublk_device *ub);
+ static bool ublk_try_buf_match(struct ublk_device *ub, struct request *rq,
+ 				  u32 *buf_idx, u32 *buf_off);
+ static void ublk_buf_cleanup(struct ublk_device *ub);
++static u32 ublk_rq_dmabuf_id(const struct request *req);
++static void ublk_dmabuf_kill(struct ublk_device *ub);
++static void ublk_dmabuf_server_closed(struct ublk_device *ub);
++static void ublk_dmabuf_exit_work_fn(struct work_struct *work);
+ static void ublk_abort_queue(struct ublk_device *ub, struct ublk_queue *ubq);
+ static inline struct request *__ublk_check_and_get_req(struct ublk_device *ub,
+ 		u16 q_id, u16 tag, struct ublk_io *io);
+@@ -429,6 +450,18 @@ static inline bool ublk_iod_is_shmem_zc(const struct ublk_queue *ubq,
+ 	return ublk_get_iod(ubq, tag)->op_flags & UBLK_IO_F_SHMEM_ZC;
+ }
+ 
++static inline bool ublk_iod_is_dmabuf(const struct ublk_queue *ubq,
++				      unsigned int tag)
++{
++	return ublk_get_iod(ubq, tag)->op_flags & UBLK_IO_F_DMABUF;
++}
++
++/* A dma-buf request has data but no pages to copy or register */
++static inline bool ublk_rq_has_pages(struct request *req)
++{
++	return blk_rq_has_data(req) && !blk_mq_rq_is_dmabuf(req);
++}
++
+ static inline bool ublk_dev_support_shmem_zc(const struct ublk_device *ub)
+ {
+ 	return ub->dev_info.flags & UBLK_F_SHMEM_ZC;
+@@ -511,6 +544,13 @@ static void ublk_init_iod(struct ublk_queue *ubq, struct request *req,
+ 	iod->nr_sectors = nr_sectors;
+ 	iod->start_sector = start_sector;
+ 
++	if (blk_mq_rq_is_dmabuf(req)) {
++		iod->op_flags |= UBLK_IO_F_DMABUF;
++		iod->addr = ublk_dmabuf_addr(ublk_rq_dmabuf_id(req),
++					     req->bio->bi_iter.bi_bvec_done);
++		return;
++	}
++
+ 	/* Try shmem zero-copy match before setting addr */
+ 	if (ublk_support_shmem_zc(ubq) && blk_rq_has_data(req)) {
+ 		u32 buf_idx, buf_off;
+@@ -1357,11 +1397,510 @@ static int ublk_open(struct gendisk *disk, blk_mode_t mode)
+ 	return 0;
+ }
+ 
++static void ublk_kill_server(struct ublk_device *ub)
++{
++	pid_t tgid = ub->ublksrv_tgid;
++	struct task_struct *p;
++
++	if (tgid <= 0)
++		return;
++
++	rcu_read_lock();
++	p = pid_task(find_vpid(tgid), PIDTYPE_PID);
++	if (p)
++		send_sig(SIGKILL, p, 0);
++	rcu_read_unlock();
++}
++
++/*
++ * dma-buf I/O. The device that does DMA to the buffer is driven by the
++ * server, so the driver does not map a registered dma-buf. It gives the
++ * dma-buf an id, passes the id and the offset in each request's descriptor,
++ * and gives the server a file descriptor for the id on request, which the
++ * server maps for its device.
++ *
++ * The driver attaches to the dma-buf on the server's behalf, to hear from
++ * the exporter when the buffer is about to move. It then waits for the
++ * requests in flight, tells the server, and waits until the server has
++ * taken the buffer out of its device (UBLK_U_CMD_PUT_DMABUF). The same is
++ * done when the client unregisters the dma-buf, and for every dma-buf the
++ * server holds when the disk is deleted.
++ *
++ * A server that does not answer is treated as nvme treats a controller
++ * that does not: after a timeout it is killed. Its holds are dropped once
++ * the process has exited, by which time the kernel has closed what the
++ * process had mapped the dma-bufs with.
++ */
++#if IS_ENABLED(CONFIG_DMA_SHARED_BUFFER)
++struct ublk_dmabuf {
++	struct dma_buf_io_ctx		*ctx;
++	struct dma_buf_attachment	*attach;
++	struct ublk_device		*ub;	/* NULL once the disk is gone */
++	u32				id;
++
++	/* protected by ublk_device.dmabuf_lock */
++	struct list_head		revoke_node;
++	bool				held;	/* the server may have it mapped */
++	bool				revoking;
++	bool				gone;	/* unregistered by the client */
++};
++
++/*
++ * Protects ublk_device.dmabufs, and ublk_dmabuf.ub and .attach, of every
++ * device. Taken outside the dma-buf reservation lock, and never held while
++ * waiting for the server.
++ */
++static DEFINE_MUTEX(ublk_dmabuf_mutex);
++
++/* How long the server has to answer a revoke; the default request timeout */
++#define UBLK_DMABUF_REVOKE_TIMEOUT	(30 * HZ)
++
++static void ublk_dmabuf_clear_hold(struct ublk_device *ub,
++				   struct ublk_dmabuf *ud)
++{
++	lockdep_assert_held(&ub->dmabuf_lock);
++
++	if (ud->held)
++		ub->dmabuf_nr_held--;
++	ud->held = false;
++	ud->revoking = false;
++	list_del_init(&ud->revoke_node);
++}
++
++static void ublk_dmabuf_queue_revoke(struct ublk_device *ub,
++				     struct ublk_dmabuf *ud, bool gone)
++{
++	lockdep_assert_held(&ub->dmabuf_lock);
++
++	if (gone)
++		ud->gone = true;
++	if (ud->held && !ud->revoking) {
++		ud->revoking = true;
++		list_add_tail(&ud->revoke_node, &ub->dmabuf_revokes);
++	}
++}
++
++/*
++ * Take the dma-buf back from the server and wait until it has let go, or
++ * until the server process is gone, see ublk_dmabuf_exit_work_fn().
++ */
++static void ublk_dmabuf_revoke(struct ublk_device *ub, struct ublk_dmabuf *ud,
++			       bool gone)
++{
++	spin_lock(&ub->dmabuf_lock);
++	ublk_dmabuf_queue_revoke(ub, ud, gone);
++	spin_unlock(&ub->dmabuf_lock);
++
++	wake_up_all(&ub->dmabuf_wq);
++	if (wait_event_timeout(ub->dmabuf_wq, !READ_ONCE(ud->held),
++			       UBLK_DMABUF_REVOKE_TIMEOUT))
++		return;
++
++	ublk_kill_server(ub);
++	wait_event(ub->dmabuf_wq, !READ_ONCE(ud->held));
++}
++
++/* Called by the exporter with the reservation lock held */
++static void ublk_dmabuf_invalidate_mappings(struct dma_buf_attachment *attach)
++{
++	struct ublk_dmabuf *ud = attach->importer_priv;
++	/* The attachment exists, so ublk_dmabuf_kill() has not cleared ->ub */
++	struct ublk_device *ub = ud->ub;
++
++	/* A request the server sits on is ended by ublk_timeout() */
++	atomic_inc(&ub->dmabuf_draining);
++	dma_buf_io_invalidate_mappings(ud->ctx);
++	atomic_dec(&ub->dmabuf_draining);
++
++	ublk_dmabuf_revoke(ub, ud, false);
++}
++
++static const struct dma_buf_attach_ops ublk_dmabuf_attach_ops = {
++	.invalidate_mappings	= ublk_dmabuf_invalidate_mappings,
++	.allow_peer2peer	= true,
++};
++
++static struct dma_buf_io_map *ublk_dmabuf_io_map(struct dma_buf_io_ctx *ctx)
++{
++	struct sg_table sgt = {};
++	struct dma_buf_io_map *map;
++	int ret;
++
++	map = kzalloc_obj(*map);
++	if (!map)
++		return ERR_PTR(-ENOMEM);
++
++	ret = dma_buf_io_init_map(ctx, map, &sgt);
++	if (ret) {
++		kfree(map);
++		return ERR_PTR(ret);
++	}
++	/* Nothing is mapped here; count segments as a page vector would */
++	map->min_seg_shift = PAGE_SHIFT;
++	return map;
++}
++
++static void ublk_dmabuf_io_unmap(struct dma_buf_io_ctx *ctx,
++				 struct dma_buf_io_map *map)
++{
++	kfree(map);
++}
++
++static void ublk_dmabuf_io_release(struct dma_buf_io_ctx *ctx)
++{
++	struct dma_buf_attachment *attach = NULL;
++	struct ublk_dmabuf *ud = ctx->dev_priv;
++	struct ublk_device *ub;
++
++	mutex_lock(&ublk_dmabuf_mutex);
++	ub = ud->ub;
++	if (ub && WARN_ON_ONCE(!ublk_get_device(ub)))
++		ub = NULL;
++	mutex_unlock(&ublk_dmabuf_mutex);
++
++	if (ub) {
++		ublk_dmabuf_revoke(ub, ud, true);
++
++		mutex_lock(&ublk_dmabuf_mutex);
++		if (ud->ub) {
++			xa_erase(&ub->dmabufs, ud->id);
++			attach = ud->attach;
++		}
++		mutex_unlock(&ublk_dmabuf_mutex);
++
++		if (attach)
++			dma_buf_detach(ctx->dmabuf, attach);
++		ublk_put_device(ub);
++	}
++	kfree(ud);
++}
++
++static const struct dma_buf_io_ops ublk_dmabuf_io_ops = {
++	.map		= ublk_dmabuf_io_map,
++	.unmap		= ublk_dmabuf_io_unmap,
++	.release	= ublk_dmabuf_io_release,
++};
++
++static int ublk_init_dma_buf_io_ctx(struct block_device *bdev,
++				    struct dma_buf_io_ctx *ctx)
++{
++	struct ublk_device *ub = bdev->bd_disk->private_data;
++	struct dma_buf_attachment *attach;
++	struct ublk_dmabuf *ud;
++	int ret;
++
++	if (!(ub->dev_info.flags & UBLK_F_DMABUF))
++		return -EOPNOTSUPP;
++
++	ud = kzalloc_obj(*ud);
++	if (!ud)
++		return -ENOMEM;
++	ud->ctx = ctx;
++	ud->ub = ub;
++	INIT_LIST_HEAD(&ud->revoke_node);
++
++	/*
++	 * The char device stands for the server. Nothing is mapped through
++	 * the attachment; it is there for ->invalidate_mappings().
++	 */
++	attach = dma_buf_dynamic_attach(ctx->dmabuf, &ub->cdev_dev,
++					&ublk_dmabuf_attach_ops, ud);
++	if (IS_ERR(attach)) {
++		kfree(ud);
++		return PTR_ERR(attach);
++	}
++	ud->attach = attach;
++
++	mutex_lock(&ublk_dmabuf_mutex);
++	/* ublk_dmabuf_kill() runs after the disk is detached */
++	if (READ_ONCE(ub->ub_disk) != bdev->bd_disk)
++		ret = -ENODEV;
++	else
++		ret = xa_alloc_cyclic(&ub->dmabufs, &ud->id, ud,
++				      XA_LIMIT(1, UBLK_DMABUF_EVENT_GONE - 1),
++				      &ub->dmabuf_next_id, GFP_KERNEL);
++	mutex_unlock(&ublk_dmabuf_mutex);
++	if (ret < 0) {
++		dma_buf_detach(ctx->dmabuf, attach);
++		kfree(ud);
++		return ret;
++	}
++
++	ctx->dev_priv = ud;
++	ctx->dev_ops = &ublk_dmabuf_io_ops;
++	return 0;
++}
++
++/* The request holds a reference on its map, which keeps the context alive */
++static u32 ublk_rq_dmabuf_id(const struct request *req)
++{
++	const struct ublk_dmabuf *ud = req->bio->bi_dmabuf_map->ctx->dev_priv;
++
++	return ud->id;
++}
++
++static void ublk_dmabuf_drop_holds(struct ublk_device *ub)
++{
++	struct ublk_dmabuf *ud;
++	unsigned long id;
++
++	mutex_lock(&ublk_dmabuf_mutex);
++	spin_lock(&ub->dmabuf_lock);
++	xa_for_each(&ub->dmabufs, id, ud)
++		ublk_dmabuf_clear_hold(ub, ud);
++	spin_unlock(&ub->dmabuf_lock);
++	mutex_unlock(&ublk_dmabuf_mutex);
++
++	wake_up_all(&ub->dmabuf_wq);
++}
++
++static bool ublk_dmabuf_server_exited(struct ublk_device *ub)
++{
++	struct task_struct *p;
++	bool exited;
++
++	lockdep_assert_held(&ub->dmabuf_lock);
++
++	if (!ub->dmabuf_srv)
++		return true;
++
++	rcu_read_lock();
++	p = pid_task(ub->dmabuf_srv, PIDTYPE_TGID);
++	/* A zombie has closed its files, the last thread those of the group */
++	exited = !p || (READ_ONCE(p->exit_state) && thread_group_empty(p));
++	rcu_read_unlock();
++	return exited;
++}
++
++/*
++ * The server closed the char device with dma-bufs held. It can still give
++ * them up. If it does not, they are dropped when the process has exited:
++ * what it had mapped them with has been closed by then, unless it passed
++ * that to another process.
++ */
++static void ublk_dmabuf_exit_work_fn(struct work_struct *work)
++{
++	struct ublk_device *ub = container_of(to_delayed_work(work),
++			struct ublk_device, dmabuf_exit_work);
++	bool wait;
++
++	spin_lock(&ub->dmabuf_lock);
++	wait = ub->dmabuf_nr_held && !ublk_dmabuf_server_exited(ub);
++	spin_unlock(&ub->dmabuf_lock);
++
++	if (wait) {
++		schedule_delayed_work(&ub->dmabuf_exit_work, HZ / 10);
++		return;
++	}
++
++	ublk_dmabuf_drop_holds(ub);
++	ublk_put_device(ub);
++}
++
++static void ublk_dmabuf_server_closed(struct ublk_device *ub)
++{
++	if (!READ_ONCE(ub->dmabuf_nr_held) || !ublk_get_device(ub))
++		return;
++	if (!schedule_delayed_work(&ub->dmabuf_exit_work, 0))
++		ublk_put_device(ub);
++}
++
++/*
++ * The disk is gone: take back what the server holds, then end every
++ * registration. No request is in flight, and the device is
++ * UBLK_S_DEV_DEAD, so the server cannot take a new hold.
++ */
++static void ublk_dmabuf_kill(struct ublk_device *ub)
++{
++	struct ublk_dmabuf *ud;
++	unsigned long id;
++
++	mutex_lock(&ublk_dmabuf_mutex);
++	spin_lock(&ub->dmabuf_lock);
++	xa_for_each(&ub->dmabufs, id, ud)
++		ublk_dmabuf_queue_revoke(ub, ud, true);
++	spin_unlock(&ub->dmabuf_lock);
++	mutex_unlock(&ublk_dmabuf_mutex);
++
++	wake_up_all(&ub->dmabuf_wq);
++	if (!wait_event_timeout(ub->dmabuf_wq, !READ_ONCE(ub->dmabuf_nr_held),
++				UBLK_DMABUF_REVOKE_TIMEOUT)) {
++		ublk_kill_server(ub);
++		wait_event(ub->dmabuf_wq, !READ_ONCE(ub->dmabuf_nr_held));
++	}
++
++	mutex_lock(&ublk_dmabuf_mutex);
++	xa_for_each(&ub->dmabufs, id, ud) {
++		dma_buf_io_detach(ud->ctx);
++		dma_buf_detach(ud->ctx->dmabuf, ud->attach);
++		ud->attach = NULL;
++		ud->ub = NULL;
++		xa_erase(&ub->dmabufs, id);
++	}
++	mutex_unlock(&ublk_dmabuf_mutex);
++}
++
++static struct ublk_dmabuf *ublk_dmabuf_lookup(struct ublk_device *ub,
++					      struct ublksrv_ctrl_cmd *header)
++{
++	lockdep_assert_held(&ublk_dmabuf_mutex);
++
++	if (!header->data[0] || header->data[0] >= UBLK_DMABUF_EVENT_GONE)
++		return NULL;
++	return xa_load(&ub->dmabufs, header->data[0]);
++}
++
++static int ublk_ctrl_get_dmabuf_fd(struct ublk_device *ub,
++				   struct ublksrv_ctrl_cmd *header)
++{
++	struct ublk_dmabuf *ud;
++	int fd, ret = 0;
++
++	if (!(ub->dev_info.flags & UBLK_F_DMABUF))
++		return -EOPNOTSUPP;
++
++	fd = get_unused_fd_flags(O_CLOEXEC);
++	if (fd < 0)
++		return fd;
++
++	mutex_lock(&ublk_dmabuf_mutex);
++	ud = ublk_dmabuf_lookup(ub, header);
++	if (ub->dev_info.state == UBLK_S_DEV_DEAD) {
++		ret = -ENODEV;
++	} else if (!ud) {
++		ret = -ENOENT;
++	} else {
++		struct pid *srv = task_tgid(current);
++
++		spin_lock(&ub->dmabuf_lock);
++		if (ud->gone) {
++			ret = -ENOENT;
++		} else if (ud->revoking ||
++			   (ub->dmabuf_nr_held && ub->dmabuf_srv != srv)) {
++			/* being revoked, or a dead server's holds remain */
++			ret = -EBUSY;
++		} else {
++			if (ub->dmabuf_srv != srv) {
++				put_pid(ub->dmabuf_srv);
++				ub->dmabuf_srv = get_pid(srv);
++			}
++			if (!ud->held)
++				ub->dmabuf_nr_held++;
++			ud->held = true;
++		}
++		spin_unlock(&ub->dmabuf_lock);
++	}
++	if (!ret) {
++		get_dma_buf(ud->ctx->dmabuf);
++		fd_install(fd, ud->ctx->dmabuf->file);
++	}
++	mutex_unlock(&ublk_dmabuf_mutex);
++
++	if (ret) {
++		put_unused_fd(fd);
++		return ret;
++	}
++	return fd;
++}
++
++static int ublk_ctrl_put_dmabuf(struct ublk_device *ub,
++				struct ublksrv_ctrl_cmd *header)
++{
++	struct ublk_dmabuf *ud;
++	int ret = -ENOENT;
++
++	if (!(ub->dev_info.flags & UBLK_F_DMABUF))
++		return -EOPNOTSUPP;
++
++	mutex_lock(&ublk_dmabuf_mutex);
++	ud = ublk_dmabuf_lookup(ub, header);
++	if (ud) {
++		spin_lock(&ub->dmabuf_lock);
++		ret = ud->held ? 0 : -EINVAL;
++		ublk_dmabuf_clear_hold(ub, ud);
++		spin_unlock(&ub->dmabuf_lock);
++	}
++	mutex_unlock(&ublk_dmabuf_mutex);
++
++	wake_up_all(&ub->dmabuf_wq);
++	return ret;
++}
++
++/* True if there is an event in @ev, or there will never be one */
++static bool ublk_dmabuf_pop_event(struct ublk_device *ub, u32 *ev)
++{
++	struct ublk_dmabuf *ud;
++
++	spin_lock(&ub->dmabuf_lock);
++	ud = list_first_entry_or_null(&ub->dmabuf_revokes, struct ublk_dmabuf,
++				      revoke_node);
++	if (ud) {
++		list_del_init(&ud->revoke_node);
++		*ev = ud->id;
++		if (ud->gone)
++			*ev |= UBLK_DMABUF_EVENT_GONE;
++	}
++	spin_unlock(&ub->dmabuf_lock);
++
++	return ud || ub->dev_info.state == UBLK_S_DEV_DEAD;
++}
++
++static int ublk_ctrl_wait_dmabuf_event(struct ublk_device *ub)
++{
++	u32 ev = 0;
++
++	if (!(ub->dev_info.flags & UBLK_F_DMABUF))
++		return -EOPNOTSUPP;
++
++	if (wait_event_interruptible(ub->dmabuf_wq,
++				     ublk_dmabuf_pop_event(ub, &ev)))
++		return -EINTR;
++	return ev ? ev : -ENODEV;
++}
++#else
++#define ublk_init_dma_buf_io_ctx	NULL
++
++static u32 ublk_rq_dmabuf_id(const struct request *req)
++{
++	return 0;
++}
++
++static void ublk_dmabuf_server_closed(struct ublk_device *ub)
++{
++}
++
++static void ublk_dmabuf_exit_work_fn(struct work_struct *work)
++{
++}
++
++static void ublk_dmabuf_kill(struct ublk_device *ub)
++{
++}
++
++static int ublk_ctrl_get_dmabuf_fd(struct ublk_device *ub,
++				   struct ublksrv_ctrl_cmd *header)
++{
++	return -EOPNOTSUPP;
++}
++
++static int ublk_ctrl_put_dmabuf(struct ublk_device *ub,
++				struct ublksrv_ctrl_cmd *header)
++{
++	return -EOPNOTSUPP;
++}
++
++static int ublk_ctrl_wait_dmabuf_event(struct ublk_device *ub)
++{
++	return -EOPNOTSUPP;
++}
++#endif /* CONFIG_DMA_SHARED_BUFFER */
++
+ static const struct block_device_operations ub_fops = {
+ 	.owner =	THIS_MODULE,
+ 	.open =		ublk_open,
+ 	.free_disk =	ublk_free_disk,
+ 	.report_zones =	ublk_report_zones,
++	.init_dma_buf_io_ctx = ublk_init_dma_buf_io_ctx,
+ };
+ 
+ static bool ublk_copy_user_bvec(const struct bio_vec *bv, unsigned *offset,
+@@ -1582,6 +2121,10 @@ static inline void __ublk_complete_rq(struct request *req, struct ublk_io *io,
+ 	if (ublk_iod_is_shmem_zc(req->mq_hctx->driver_data, req->tag))
+ 		goto exit;
+ 
++	/* dma-buf: the server's device moved the data */
++	if (blk_mq_rq_is_dmabuf(req))
++		goto exit;
++
+ 	/* for READ request, writing data in iod->addr to rq buffers */
+ 	unmapped_bytes = ublk_unmap_io(need_map, req, io);
+ 
+@@ -1752,6 +2295,10 @@ static bool ublk_start_io(const struct ublk_queue *ubq, struct request *req,
+ 	if (ublk_iod_is_shmem_zc(ubq, req->tag))
+ 		return true;
+ 
++	/* dma-buf: no pages to copy */
++	if (ublk_iod_is_dmabuf(ubq, req->tag))
++		return true;
++
+ 	mapped_bytes = ublk_map_io(ubq, req, io);
+ 
+ 	/* partially mapped, update io descriptor */
+@@ -1818,7 +2365,7 @@ static void ublk_dispatch_req(struct ublk_queue *ubq, struct request *req)
+ 	if (!ublk_start_io(ubq, req, io))
+ 		return;
+ 
+-	if (ublk_support_auto_buf_reg(ubq) && blk_rq_has_data(req)) {
++	if (ublk_support_auto_buf_reg(ubq) && ublk_rq_has_pages(req)) {
+ 		ublk_auto_buf_dispatch(ubq, req, io, io->cmd, issue_flags);
+ 	} else {
+ 		ublk_init_req_ref(ubq, io);
+@@ -1839,7 +2386,7 @@ static bool __ublk_batch_prep_dispatch(struct ublk_queue *ubq,
+ 	if (!ublk_start_io(ubq, req, io))
+ 		return false;
+ 
+-	if (ublk_support_auto_buf_reg(ubq) && blk_rq_has_data(req)) {
++	if (ublk_support_auto_buf_reg(ubq) && ublk_rq_has_pages(req)) {
+ 		res = ublk_auto_buf_register(ubq, req, io, cmd,
+ 				data->issue_flags);
+ 
+@@ -2127,22 +2674,24 @@ static void ublk_queue_cmd_list(struct ublk_io *io, struct rq_list *l)
+ static enum blk_eh_timer_return ublk_timeout(struct request *rq)
+ {
+ 	struct ublk_queue *ubq = rq->mq_hctx->driver_data;
+-	pid_t tgid = ubq->dev->ublksrv_tgid;
+-	struct task_struct *p;
+-	struct pid *pid;
++	struct ublk_device *ub = ubq->dev;
+ 
+-	if (!(ubq->flags & UBLK_F_UNPRIVILEGED_DEV))
++	if (!(ubq->flags & UBLK_F_UNPRIVILEGED_DEV)) {
++		/*
++		 * An exporter that wants to move a dma-buf is waiting for
++		 * this request, with the reservation lock held. The request
++		 * ends with the server.
++		 */
++		if (ublk_iod_is_dmabuf(ubq, rq->tag) &&
++		    atomic_read(&ub->dmabuf_draining))
++			ublk_kill_server(ub);
+ 		return BLK_EH_RESET_TIMER;
++	}
+ 
+-	if (unlikely(!tgid))
++	if (unlikely(!ub->ublksrv_tgid))
+ 		return BLK_EH_RESET_TIMER;
+ 
+-	rcu_read_lock();
+-	pid = find_vpid(tgid);
+-	p = pid_task(pid, PIDTYPE_PID);
+-	if (p)
+-		send_sig(SIGKILL, p, 0);
+-	rcu_read_unlock();
++	ublk_kill_server(ub);
+ 	return BLK_EH_DONE;
+ }
+ 
+@@ -2531,6 +3080,8 @@ static void ublk_ch_release_work_fn(struct work_struct *work)
+ 	struct gendisk *disk;
+ 	int i;
+ 
++	ublk_dmabuf_server_closed(ub);
++
+ 	/*
+ 	 * For zero-copy and auto buffer register modes, I/O references
+ 	 * might not be dropped naturally when the daemon is killed, but
+@@ -3013,6 +3564,7 @@ static void ublk_stop_dev_unlocked(struct ublk_device *ub)
+ 		ublk_force_abort_dev(ub);
+ 	del_gendisk(ub->ub_disk);
+ 	disk = ublk_detach_disk(ub);
++	ublk_dmabuf_kill(ub);
+ 	put_disk(disk);
+ }
+ 
+@@ -3237,7 +3789,7 @@ ublk_daemon_register_io_buf(struct io_uring_cmd *cmd,
+ 		return ublk_register_io_buf(cmd, ub, q_id, tag, io, index,
+ 					    issue_flags);
+ 
+-	if (!ublk_dev_support_zero_copy(ub) || !blk_rq_has_data(req))
++	if (!ublk_dev_support_zero_copy(ub) || !ublk_rq_has_pages(req))
+ 		return -EINVAL;
+ 
+ 	ret = io_buffer_register_bvec(cmd, req, ublk_io_release, index,
+@@ -3525,7 +4077,7 @@ static inline struct request *__ublk_check_and_get_req(struct ublk_device *ub,
+ 	if (unlikely(!blk_mq_request_started(req) || req->tag != tag))
+ 		goto fail_put;
+ 
+-	if (!blk_rq_has_data(req))
++	if (!ublk_rq_has_pages(req))
+ 		goto fail_put;
+ 
+ 	return req;
+@@ -4111,7 +4663,7 @@ ublk_user_copy(struct kiocb *iocb, struct iov_iter *iter, int dir)
+ 			return -EINVAL;
+ 
+ 		req = io->req;
+-		if (!blk_rq_has_data(req))
++		if (!ublk_rq_has_pages(req))
+ 			return -EINVAL;
+ 	} else {
+ 		req = __ublk_check_and_get_req(ub, q_id, tag, io);
+@@ -4335,6 +4887,9 @@ static void ublk_cdev_rel(struct device *dev)
+ 	struct ublk_device *ub = container_of(dev, struct ublk_device, cdev_dev);
+ 
+ 	ublk_buf_cleanup(ub);
++	WARN_ON_ONCE(!xa_empty(&ub->dmabufs));
++	xa_destroy(&ub->dmabufs);
++	put_pid(ub->dmabuf_srv);
+ 	blk_mq_free_tag_set(&ub->tag_set);
+ 	ublk_deinit_queues(ub);
+ 	ublk_free_dev_number(ub);
+@@ -4705,6 +5260,14 @@ static int ublk_ctrl_add_dev(const struct ublksrv_ctrl_cmd *header)
+ 		return -EINVAL;
+ 	}
+ 
++	/*
++	 * The server is handed the dma-bufs of other processes, and a dma-buf
++	 * request has no pages to copy into a server buffer.
++	 */
++	if ((info.flags & UBLK_F_DMABUF) &&
++	    (info.flags & (UBLK_F_UNPRIVILEGED_DEV | UBLK_F_NEED_GET_DATA)))
++		return -EINVAL;
++
+ 	if ((info.flags & UBLK_F_QUIESCE) && !(info.flags & UBLK_F_USER_RECOVERY)) {
+ 		pr_warn("UBLK_F_QUIESCE requires UBLK_F_USER_RECOVERY\n");
+ 		return -EINVAL;
+@@ -4773,6 +5336,11 @@ static int ublk_ctrl_add_dev(const struct ublksrv_ctrl_cmd *header)
+ 	mutex_init(&ub->cancel_mutex);
+ 	mt_init(&ub->buf_tree);
+ 	ida_init(&ub->buf_ida);
++	xa_init_flags(&ub->dmabufs, XA_FLAGS_ALLOC1);
++	spin_lock_init(&ub->dmabuf_lock);
++	INIT_LIST_HEAD(&ub->dmabuf_revokes);
++	init_waitqueue_head(&ub->dmabuf_wq);
++	INIT_DELAYED_WORK(&ub->dmabuf_exit_work, ublk_dmabuf_exit_work_fn);
+ 	INIT_WORK(&ub->partition_scan_work, ublk_partition_scan_work);
+ 
+ 	ret = ublk_alloc_dev_number(ub, header->dev_id);
+@@ -5727,6 +6295,9 @@ static int ublk_ctrl_uring_cmd_permission(struct ublk_device *ub,
+ 	case UBLK_CMD_TRY_STOP_DEV:
+ 	case UBLK_CMD_REG_BUF:
+ 	case UBLK_CMD_UNREG_BUF:
++	case UBLK_CMD_GET_DMABUF_FD:
++	case UBLK_CMD_PUT_DMABUF:
++	case UBLK_CMD_WAIT_DMABUF_EVENT:
+ 		mask = MAY_READ | MAY_WRITE;
+ 		break;
+ 	default:
+@@ -5857,6 +6428,15 @@ static int ublk_ctrl_uring_cmd(struct io_uring_cmd *cmd,
+ 	case UBLK_CMD_UNREG_BUF:
+ 		ret = ublk_ctrl_unreg_buf(ub, &header);
+ 		break;
++	case UBLK_CMD_GET_DMABUF_FD:
++		ret = ublk_ctrl_get_dmabuf_fd(ub, &header);
++		break;
++	case UBLK_CMD_PUT_DMABUF:
++		ret = ublk_ctrl_put_dmabuf(ub, &header);
++		break;
++	case UBLK_CMD_WAIT_DMABUF_EVENT:
++		ret = ublk_ctrl_wait_dmabuf_event(ub);
++		break;
+ 	default:
+ 		ret = -EOPNOTSUPP;
+ 		break;
+@@ -5962,4 +6542,5 @@ MODULE_PARM_DESC(ublks_max, "max number of unprivileged ublk devices allowed to
+ 
+ MODULE_AUTHOR("Ming Lei <ming.lei@redhat.com>");
+ MODULE_DESCRIPTION("Userspace block device");
++MODULE_IMPORT_NS("DMA_BUF");
+ MODULE_LICENSE("GPL");
+diff --git a/include/uapi/linux/ublk_cmd.h b/include/uapi/linux/ublk_cmd.h
+--- a/include/uapi/linux/ublk_cmd.h
++++ b/include/uapi/linux/ublk_cmd.h
+@@ -86,6 +86,43 @@
+ #define UBLK_U_CMD_UNREG_BUF		\
+ 	_IOWR('u', 0x19, struct ublksrv_ctrl_cmd)
+ 
++/*
++ * Get a file descriptor for a dma-buf that was registered for I/O against
++ * the ublk block device (UBLK_F_DMABUF). From then on the server holds the
++ * dma-buf: it may map it for its device, and the driver will not let the
++ * exporter move the buffer, or the client unregister it, before the server
++ * has given it up with UBLK_U_CMD_PUT_DMABUF.
++ * Input:  ctrl_cmd.data[0] = dma-buf id, from ublk_dmabuf_id(iod->addr)
++ * Result: >= 0 is a new O_CLOEXEC dma-buf file descriptor, -ENOENT if the
++ *         id is not, or is no longer, registered, -EBUSY if the dma-buf is
++ *         being revoked
++ */
++#define UBLK_U_CMD_GET_DMABUF_FD	\
++	_IOWR('u', 0x1a, struct ublksrv_ctrl_cmd)
++/*
++ * Give up a dma-buf: the server's device no longer has it mapped. After a
++ * revoke event the server must remove its device mapping first. To use the
++ * dma-buf again it sends UBLK_U_CMD_GET_DMABUF_FD again.
++ * Input:  ctrl_cmd.data[0] = dma-buf id
++ */
++#define UBLK_U_CMD_PUT_DMABUF		\
++	_IOWR('u', 0x1b, struct ublksrv_ctrl_cmd)
++/*
++ * Wait for the next revoke event: a dma-buf the server holds is about to be
++ * moved by its exporter, or has been unregistered. No request on the
++ * dma-buf is in flight, and none is issued until the server has answered
++ * with UBLK_U_CMD_PUT_DMABUF. The exporter, or the client, waits for that
++ * answer.
++ * Result: > 0 is the dma-buf id, with UBLK_DMABUF_EVENT_GONE set if the
++ *         dma-buf was unregistered and the id is dead; -ENODEV if the
++ *         device is not started; -EINTR
++ */
++#define UBLK_U_CMD_WAIT_DMABUF_EVENT	\
++	_IOWR('u', 0x1c, struct ublksrv_ctrl_cmd)
++
++/* Set in the result of UBLK_U_CMD_WAIT_DMABUF_EVENT; ids are below it */
++#define UBLK_DMABUF_EVENT_GONE		(1U << 30)
++
+ /* Parameter buffer for UBLK_U_CMD_REG_BUF, pointed to by ctrl_cmd.addr */
+ struct ublk_shmem_buf_reg {
+ 	__u64	addr;	/* userspace virtual address of shared memory */
+@@ -417,6 +454,21 @@ struct ublk_shmem_buf_reg {
+  */
+ #define UBLK_F_SHMEM_ZC	(1ULL << 19)
+ 
++/*
++ * The server can do I/O on dma-bufs. When set, a dma-buf can be registered
++ * for I/O against the ublk block device (io_uring registered buffers of the
++ * dma-buf type). A request for such a buffer has no pages: the driver sets
++ * UBLK_IO_F_DMABUF and addr encodes a dma-buf id and the byte offset in the
++ * dma-buf. The server gets a file descriptor for the id with
++ * UBLK_U_CMD_GET_DMABUF_FD and maps the dma-buf for the device it drives,
++ * such as an RDMA memory region. The driver does not map the dma-buf. It
++ * passes the exporter's notice that the buffer is moving on to the server
++ * as a revoke event; a server must handle UBLK_U_CMD_WAIT_DMABUF_EVENT.
++ *
++ * Not available to unprivileged devices, and not with UBLK_F_NEED_GET_DATA.
++ */
++#define UBLK_F_DMABUF	(1ULL << 20)
++
+ /* device state */
+ #define UBLK_S_DEV_DEAD	0
+ #define UBLK_S_DEV_LIVE	1
+@@ -523,6 +575,14 @@ struct ublksrv_ctrl_dev_info {
+  */
+ #define		UBLK_IO_F_SHMEM_ZC		(1U << 19)
+ 
++/*
++ * The request's data is a range of a registered dma-buf. When set, the addr
++ * field in ublksrv_io_desc encodes the dma-buf id and byte offset; see
++ * ublk_dmabuf_id() and ublk_dmabuf_offset(). The request has no pages, so
++ * it cannot be copied or registered as an io_uring buffer.
++ */
++#define		UBLK_IO_F_DMABUF		(1U << 20)
++
+ /*
+  * io cmd is described by this structure, and stored in share memory, indexed
+  * by request tag.
+@@ -823,4 +883,29 @@ static inline __u32 ublk_shmem_zc_offset(__u64 addr)
+ 	return (__u32)(addr & UBLK_SHMEM_ZC_OFF_MASK);
+ }
+ 
++/*
++ * dma-buf addr encoding for UBLK_IO_F_DMABUF.
++ *
++ * When UBLK_IO_F_DMABUF is set, ublksrv_io_desc.addr is encoded as:
++ *   bits [0:31]  = byte offset within the dma-buf
++ *   bits [32:63] = dma-buf id, never zero
++ */
++#define UBLK_DMABUF_OFF_MASK		0xffffffffULL
++#define UBLK_DMABUF_ID_OFF		32
++
++static inline __u64 ublk_dmabuf_addr(__u32 id, __u32 offset)
++{
++	return ((__u64)id << UBLK_DMABUF_ID_OFF) | offset;
++}
++
++static inline __u32 ublk_dmabuf_id(__u64 addr)
++{
++	return addr >> UBLK_DMABUF_ID_OFF;
++}
++
++static inline __u32 ublk_dmabuf_offset(__u64 addr)
++{
++	return (__u32)(addr & UBLK_DMABUF_OFF_MASK);
++}
++
+ #endif
+-- 
+2.53.0
+
