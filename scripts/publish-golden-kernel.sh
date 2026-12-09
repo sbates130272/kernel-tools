@@ -167,7 +167,9 @@ if [ -n "$VM_TEST" ]; then
     vm() {
         python3 - "$1" <<'EOF'
 import json, sys
-value = json.load(open("vm-test.json")).get(sys.argv[1], "unknown")
+value = json.load(open("vm-test.json"))
+for key in sys.argv[1].split("."):
+    value = value.get(key, "unknown") if isinstance(value, dict) else "unknown"
 print(str(value).lower() if isinstance(value, bool) else value)
 EOF
     }
@@ -177,6 +179,7 @@ EOF
         --annotation "$NS.vm-test.system-memory-data-verified=$(vm system_memory_data_verified)" \
         --annotation "$NS.vm-test.gpu-memory-data-verified=$(vm gpu_memory_data_verified)" \
         --annotation "$NS.vm-test.run=$(vm run)" \
+        --annotation "$NS.vm-test.ublk-selftests=$(vm ublk.result)" \
         vm-test.json:application/json
 fi
 
