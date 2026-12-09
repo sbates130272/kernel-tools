@@ -194,8 +194,9 @@ Patch series live under `patches/`:
 - **`dmabuf-72x-backport/`** — io\_uring DMA-BUF v11 backport onto v7.2.x stable
 - **`dmabuf-nvme-rdma/`** — backport of the upstream RFC for dma-buf I/O on
   NVMe over RDMA; applies on the series above, not built into the golden kernel
-- **`dmabuf-ublk/`** — RFC for dma-buf I/O on ublk, where the server drives
-  the DMA-capable device from userspace, with `kublk` selftests that the
+- **`dmabuf-ublk/`** — design note for the dma-buf I/O on ublk RFC, where the
+  server drives the DMA-capable device from userspace. The patches are 0039
+  and 0040 of `dmabuf-72x-backport`, with `kublk` selftests that the
   `golden-kernel` workflow runs in a VM
 - **`knod/`** — Taehee Yoo's KNOD in-kernel network offload RFC patches
 

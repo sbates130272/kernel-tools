@@ -9,9 +9,8 @@ name: golden-kernel
 # and has `ktool dmabuf-test` install the kernel in it and run
 # userspace/amdgpu-dmabuf-io against the raw device and an XFS file.
 #
-# A second guest tests patches/dmabuf-ublk, which are not in the kernel: it
-# boots the same kernel and swaps in a ublk_drv built from the patched
-# source (the `ublk-test` job). Nothing is published on its word.
+# A second guest boots the same kernel and runs the ublk selftests the
+# series adds, dma-buf I/O on a ublk disk (the `ublk-test` job).
 #
 # Names. The series has a name and a version (the SERIES file beside the
 # patches), and both are in the kernel release:
@@ -30,7 +29,7 @@ name: golden-kernel
 # either, and every manual run, builds.
 #
 # Only a manual run with publish=true publishes, and only a kernel that
-# passed the VM test:
+# passed both VM tests:
 #
 #   - an OCI artifact, REGISTRY_REPO:<release>-<build>, whose manifest says
 #     what the kernel is and whose config blob lists every patch with its
@@ -69,7 +68,6 @@ on:
       - 'scripts/publish-golden-kernel.sh'
       - 'userspace/amdgpu-dmabuf-io/**'
       - 'ktool/ktool/dmabuf_test.py'
-      - 'patches/dmabuf-ublk/**'
       - 'scripts/build-ublk-dmabuf-test.sh'
       - '.github/workflows/golden-kernel.yml'
 
@@ -393,12 +391,10 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # patches/dmabuf-ublk on the same kernel. They change one module and add
-  # selftests, so no second kernel is built: scripts/build-ublk-dmabuf-test.sh
-  # builds ublk_drv.ko against the kernel's headers package, and kublk. The
-  # guest boots the kernel (qemu-tool-action installs the packages into a
-  # copy of the guest image), loads that module and runs the selftests.
-  # An RFC on top of the kernel, not part of it: publish does not wait for it.
+  # The ublk part of the series (0039, 0040) on the same kernel: the guest
+  # boots it (qemu-tool-action installs the packages into a copy of the
+  # guest image) and runs the kublk selftests, built from the kernel's
+  # sources by scripts/build-ublk-dmabuf-test.sh.
   ublk-test:
     name: ublk dma-buf selftests in a VM
     needs: [plan, build]
@@ -429,9 +425,7 @@ jobs:
           (cd out && sha256sum -c ./*.tar.sha256)
           ls -l out
 
-      # In the image the kernel was built in: the headers package carries
-      # host programs (modpost, objtool) built there.
-      - name: Build the patched ublk_drv and the selftests
+      - name: Build the selftests
         id: test-build
         run: |
           mkdir -p ublk-work ublk-test kernel-debs
@@ -511,8 +505,9 @@ jobs:
     name: publish
     if: >-
       github.event_name == 'workflow_dispatch' && inputs.publish &&
-      needs.build.result == 'success' && needs.vm-test.result == 'success'
-    needs: [build, vm-test]
+      needs.build.result == 'success' && needs.vm-test.result == 'success' &&
+      needs.ublk-test.result == 'success'
+    needs: [build, vm-test, ublk-test]
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -1,22 +1,23 @@
 #!/bin/bash
-# Build what tests patches/dmabuf-ublk on a golden kernel, without building
-# a kernel: the patches change one module, ublk_drv, and add selftests.
+# Build the ublk selftests (kublk and its scripts) for a golden kernel, to
+# run in a guest booted on it. They are built from the kernel's sources, the
+# tag plus the series, and linked statically, so the guest needs no liburing.
 #
-# The module is built out of tree from the patched source, against the
-# headers package of the kernel the guest boots, and takes the place of the
-# kernel's own ublk_drv. The selftests (kublk and its scripts) are built
-# from the same tree and linked statically, so the guest needs no liburing.
+# With --patches, also try a change to the driver without building a kernel:
+# the patches are applied on top of the series, ublk_drv.ko is built out of
+# tree from the result against the kernel's headers package, and run.sh
+# loads it in place of the kernel's own module.
 #
 # Output, in --out, to copy into a guest and run as root:
-#   ublk_drv.ko         the patched module, for <release>
 #   ublk/               tools/testing/selftests/ublk, built
-#   run.sh              loads the module and runs the tests
+#   run.sh              runs the tests
 #   release             the kernel release all of it is for
+#   ublk_drv.ko         with --patches: the patched module
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SERIES=$HERE/../patches/dmabuf-72x-backport
-PATCHES=$HERE/../patches/dmabuf-ublk
+PATCHES=
 KERNEL_TAR=
 SRC=
 WORK=
@@ -34,7 +35,8 @@ usage: $(basename "$0") --kernel-tar FILE --work DIR --out DIR [options]
                      cloned); it is reset to the kernel's commit
   --series DIR       the series the kernel was built from
                      (default: patches/dmabuf-72x-backport)
-  --patches DIR      the patches under test (default: patches/dmabuf-ublk)
+  --patches DIR      patches to ublk_drv to try on top of the series, as a
+                     module built against the kernel's headers
   --jobs N           make -j (default: $JOBS)
 EOF
 }
@@ -84,6 +86,8 @@ KDIR=$WORK/headers/usr/src/linux-headers-$RELEASE
 [ -f "$KDIR/Module.symvers" ] || die "no headers for $RELEASE in $KERNEL_TAR"
 grep -q '^CONFIG_BLK_DEV_UBLK=m$' "$KDIR/include/config/auto.conf" ||
     die "$RELEASE does not build ublk_drv as a module"
+grep -q '^CONFIG_UDMABUF=y$' "$KDIR/include/config/auto.conf" ||
+    die "$RELEASE has no udmabuf for the dma-buf tests"
 
 # ---- sources -------------------------------------------------------------
 if [ ! -d "$SRC/.git" ] && [ ! -f "$SRC/.git" ]; then
@@ -91,25 +95,27 @@ if [ ! -d "$SRC/.git" ] && [ ! -f "$SRC/.git" ]; then
 fi
 git -C "$SRC" reset -q --hard "$COMMIT" || die "$SRC has no commit $COMMIT"
 git -C "$SRC" clean -q -fdx
-for p in "$SERIES"/[0-9]*.patch "$PATCHES"/[0-9]*.patch; do
+for p in "$SERIES"/[0-9]*.patch ${PATCHES:+"$PATCHES"/[0-9]*.patch}; do
     git -C "$SRC" apply --index "$p" || die "$(basename "$p") does not apply"
 done
 
 # ---- the module ----------------------------------------------------------
 # The headers package has the kernel's ublk_cmd.h and the kernel's include
 # path comes first, so the patched one is taken from beside the source.
-mod=$WORK/module
-rm -rf "$mod"
-mkdir -p "$mod"
-sed 's|<uapi/linux/ublk_cmd.h>|"ublk_cmd.h"|' \
-    "$SRC/drivers/block/ublk_drv.c" >"$mod/ublk_drv.c"
-grep -q '"ublk_cmd.h"' "$mod/ublk_drv.c" ||
-    die "ublk_drv.c does not include <uapi/linux/ublk_cmd.h>"
-cp "$SRC/include/uapi/linux/ublk_cmd.h" "$mod/"
-echo 'obj-m := ublk_drv.o' >"$mod/Kbuild"
-make -C "$KDIR" M="$mod" -j"$JOBS" modules
-got=$(modinfo -F vermagic "$mod/ublk_drv.ko" | cut -d' ' -f1)
-[ "$got" = "$RELEASE" ] || die "ublk_drv.ko is for $got, not $RELEASE"
+if [ -n "$PATCHES" ]; then
+    mod=$WORK/module
+    rm -rf "$mod"
+    mkdir -p "$mod"
+    sed 's|<uapi/linux/ublk_cmd.h>|"ublk_cmd.h"|' \
+        "$SRC/drivers/block/ublk_drv.c" >"$mod/ublk_drv.c"
+    grep -q '"ublk_cmd.h"' "$mod/ublk_drv.c" ||
+        die "ublk_drv.c does not include <uapi/linux/ublk_cmd.h>"
+    cp "$SRC/include/uapi/linux/ublk_cmd.h" "$mod/"
+    echo 'obj-m := ublk_drv.o' >"$mod/Kbuild"
+    make -C "$KDIR" M="$mod" -j"$JOBS" modules
+    got=$(modinfo -F vermagic "$mod/ublk_drv.ko" | cut -d' ' -f1)
+    [ "$got" = "$RELEASE" ] || die "ublk_drv.ko is for $got, not $RELEASE"
+fi
 
 # ---- the selftests -------------------------------------------------------
 make -C "$SRC" -j"$JOBS" headers_install INSTALL_HDR_PATH="$SRC/usr" >/dev/null
@@ -126,7 +132,7 @@ cp -r "$SRC/tools/testing/selftests/ublk/test_common.sh" \
 # ---- output --------------------------------------------------------------
 rm -rf "$OUT/ublk" "$OUT/ublk_drv.ko" "$OUT/run.sh" "$OUT/release"
 cp -r "$WORK/kselftest/ublk" "$OUT/ublk"
-cp "$mod/ublk_drv.ko" "$OUT/"
+[ -z "$PATCHES" ] || cp "$mod/ublk_drv.ko" "$OUT/"
 echo "$RELEASE" >"$OUT/release"
 cat >"$OUT/run.sh" <<'EOF'
 #!/bin/bash
@@ -134,11 +140,15 @@ cat >"$OUT/run.sh" <<'EOF'
 set -uo pipefail
 cd "$(dirname "$0")" || exit 1
 [ "$(uname -r)" = "$(cat release)" ] || {
-    echo "this is $(uname -r), the module is for $(cat release)" >&2; exit 1; }
+    echo "this is $(uname -r), the tests are for $(cat release)" >&2; exit 1; }
 [ $# -gt 0 ] || set -- test_dmabuf_01.sh test_dmabuf_02.sh \
     test_null_01.sh test_loop_01.sh test_stripe_01.sh
 modprobe -r ublk_drv 2>/dev/null
-insmod ublk_drv.ko || exit 1
+if [ -f ublk_drv.ko ]; then
+    insmod ublk_drv.ko || exit 1
+else
+    modprobe ublk_drv || exit 1
+fi
 dmesg -C
 cd ublk || exit 1
 ./kublk features | grep DMABUF || { echo "no UBLK_F_DMABUF" >&2; exit 1; }
@@ -166,4 +176,4 @@ exit "$failed"
 EOF
 chmod +x "$OUT/run.sh"
 ls -l "$OUT"
-echo "built the ublk dma-buf test for $RELEASE in $OUT"
+echo "built the ublk selftests for $RELEASE in $OUT"

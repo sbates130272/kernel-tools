@@ -9,5 +9,7 @@
 #   4  replaces the local block guard, iomap and XFS patches (0014 to 0017)
 #      with the upstream file I/O RFC (0026 to 0038): tags that share a
 #      registration between the files on a device, and ext4
+#   5  adds dma-buf I/O for ublk, an RFC written here and not upstream
+#      (0039), and its selftests (0040); see patches/dmabuf-ublk
 name=dmabuf
-version=4
+version=5

@@ -163,7 +163,7 @@ make olddefconfig >/dev/null
 # What the guest image is built around; a config that lost one is not it.
 for want in MODVERSIONS=y MODULE_SRCVERSION_ALL=y PCI_P2PDMA=y OBJTOOL=y \
     DEBUG_INFO_BTF=y DEBUG_INFO_BTF_MODULES=y IO_URING=y DMA_SHARED_BUFFER=y \
-    BLK_DEV_NVME=m XFS_FS=m; do
+    BLK_DEV_NVME=m XFS_FS=m BLK_DEV_UBLK=m UDMABUF=y; do
     grep -qx "CONFIG_$want" .config || die "the config lost CONFIG_$want"
 done
 # LOCALVERSION= keeps setlocalversion from adding "+" for the patched tree.
