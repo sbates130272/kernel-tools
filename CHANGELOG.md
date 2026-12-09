@@ -49,8 +49,14 @@ All notable changes to this project will be documented in this file.
   `patches/dmabuf-72x-backport` with the 13-patch RFC "fs: dma-buf direct
   I/O for XFS and ext4" (0026 to 0038). A dma-buf registration is now
   shared by the `O_DIRECT` files on one device, the raw block device
-  included, and ext4 files work. Compile tested; no version 4 kernel has
-  been built or run yet.
+  included, and ext4 files work. Built by the `golden-kernel` workflow and
+  through its VM test, raw namespace and XFS.
+
+- **dma-buf I/O for ublk in the golden kernel** — series version 5
+  (`7.2.6-dmabuf5`) takes the two ublk RFC patches below into
+  `patches/dmabuf-72x-backport` as 0039 and 0040. The `ublk-test` job runs
+  the selftests on the kernel's own `ublk_drv`, and a kernel that fails
+  them is not published.
 
 - **`patches/dmabuf-ublk`** — an RFC patch and design note for dma-buf I/O
   on ublk. A server whose backend is a device it drives from userspace (an
@@ -62,7 +68,8 @@ All notable changes to this project will be documented in this file.
   in a QEMU/KVM guest with KASAN and lockdep. The `golden-kernel` workflow
   runs them in a new `ublk-test` job, on the kernel it built, with
   `ublk_drv` rebuilt from the patched source as a module
-  (`scripts/build-ublk-dmabuf-test.sh`). Not part of the kernel the `golden-kernel` workflow builds.
+  (`scripts/build-ublk-dmabuf-test.sh`), which is how they were tested
+  before series version 5 took them in.
 
 ### Changed
 

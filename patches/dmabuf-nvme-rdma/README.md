@@ -2,7 +2,7 @@
 
 The upstream RFC "nvme-rdma: dma-buf backed I/O", four patches posted on
 2026-11-18, backported to `v7.2.6` on top of `patches/dmabuf-72x-backport`
-(series version 4, all 34 patches):
+(series version 5, all 36 patches):
 <https://lore.kernel.org/linux-nvme/20261118103327.1788667-1-anuj20.g@samsung.com/>
 
 | Patch | What it does |

@@ -236,9 +236,24 @@ local patch 0023, which checked the registered file as well. The result compiles
 block layer, io_uring, iomap, XFS, ext4, DAX and blk-crypto fallback
 enabled. All 34 patches apply to `v7.2.6` with `git apply --index`.
 
-**Not yet run.** No kernel of version 4 has been built by the
-`golden-kernel` workflow or been through its VM test, and nothing has
-exercised ext4 or a registration shared between files.
+Run on 2026-12-08: the `golden-kernel` workflow built version 4 and its VM
+test passed, which reads from the raw namespace and an XFS file. Nothing
+has exercised ext4 or a registration shared between files.
+
+## ublk (patches 0039 and 0040)
+
+Series version 5 adds dma-buf I/O for ublk. Unlike the rest of the series
+this is not a backport: it is an RFC written in this repository, with open
+design questions, and it is in the kernel so that a ublk server can be
+tried against it. The design note is `patches/dmabuf-ublk/README.md`.
+
+| Patch | What it adds |
+| --- | --- |
+| 0039 | ublk: `UBLK_F_DMABUF`. A server that drives its device from userspace is given the dma-buf id and offset of a request, a file descriptor to map, and events when a buffer is revoked |
+| 0040 | selftests: a `dmabuf` target for `kublk`, a client and two tests. Changes nothing in the kernel itself |
+
+A ublk device created without the flag behaves as before. The `ublk-test`
+job of the `golden-kernel` workflow runs the selftests on every kernel.
 
 ## Names, versions and published kernels
 
@@ -251,6 +266,7 @@ version, which goes up whenever a patch is added, removed or changed:
 | 2 | adds vectored I/O (0021 to 0023) |
 | 3 | adds two mainline fixes: `IORING_FEAT_REGBUF_TYPES` (0024) and the split check for a dma-buf bio (0025) |
 | 4 | file I/O from the upstream RFC (0026 to 0038) in place of the local 0014 to 0017: a registration is shared by the files on a device, and ext4 works |
+| 5 | adds dma-buf I/O for ublk (0039) and its selftests (0040), an RFC written here |
 
 The version is part of the kernel release, so `uname -r` says what a kernel
 can do, and every name is built from the same parts:
