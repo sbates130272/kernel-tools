@@ -52,6 +52,11 @@ All notable changes to this project will be documented in this file.
   included, and ext4 files work. Built by the `golden-kernel` workflow and
   through its VM test, raw namespace and XFS.
 
+- **ublk selftests in a published kernel's record** — `vm-test.json` of a
+  kernel published from now on has the `ublk-test` job's results under
+  `ublk`, the release notes link its run, and the record attached to the
+  OCI artifact has a `vm-test.ublk-selftests` annotation.
+
 - **dma-buf I/O for ublk in the golden kernel** — series version 5
   (`7.2.6-dmabuf5`) takes the two ublk RFC patches below into
   `patches/dmabuf-72x-backport` as 0039 and 0040. The `ublk-test` job runs

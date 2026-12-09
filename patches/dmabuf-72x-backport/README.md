@@ -295,9 +295,14 @@ What a published kernel is can be read without pulling it:
 REF=docker.io/sbates130272/batesste-ci-images-linux-golden-kernel:7.2.6-dmabuf2-b1
 oras manifest fetch "$REF"          # base, series, patch count, config, compiler
 oras manifest fetch-config "$REF"   # kernel-build.json: every patch and its sha256
-oras discover "$REF"                # the VM test's record
+oras discover "$REF"                # the VM tests' record
 oras pull "$REF"                    # the packages, the config and the patches
 ```
+
+The record (`vm-test.json`) holds the P2P reads and, from the build after
+`7.2.6-dmabuf5-b1`, the ublk selftests under `ublk`: each test and its
+result, the kernel log check and the run. Its verdicts are annotations of
+the attached record, `vm-test.result` and `vm-test.ublk-selftests`.
 
 The first release, `golden-kernel-7.2.6-dmabuf-1`, predates this scheme. It
 is series version 1 and reports `7.2.6-dmabuf`; the same kernel is also

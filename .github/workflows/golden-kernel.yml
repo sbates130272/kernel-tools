@@ -474,6 +474,50 @@ jobs:
         env:
           RELEASE: ${{ steps.test-build.outputs.release }}
 
+      # What was tested, for publish to add to the VM test's record.
+      - name: Record the ublk tests
+        env:
+          RELEASE: ${{ steps.test-build.outputs.release }}
+        run: |
+          python3 - <<'EOF'
+          import datetime, json, os, re
+          e = os.environ
+          results = dict(re.findall(r"^result: (\S+) (\S+)$",
+                                    open("ublk-test.log").read(), re.M))
+          kernel_log = results.pop("kernel-log", "unknown")
+          tests = [{"test": t, "result": r} for t, r in results.items()]
+          dmabuf = [t for t in tests if t["test"].startswith("test_dmabuf_")]
+          ok = (bool(dmabuf) and kernel_log == "pass" and
+                all(t["result"] in ("pass", "skip") for t in tests) and
+                all(t["result"] == "pass" for t in dmabuf))
+          if not ok:
+              raise SystemExit("the log does not show a passed run: %r" % results)
+          json.dump({
+              "result": "passed",
+              "kernel_release": e["RELEASE"],
+              # A dma-buf test that skipped would have failed the job.
+              "tests": tests,
+              "kernel_log": kernel_log,
+              "guest": "qemu-tool %s default fleet, 1 guest, booted on the "
+                       "kernel's packages" % e["QEMU_TOOL_VERSION"],
+              "command": "run.sh of scripts/build-ublk-dmabuf-test.sh",
+              "kernel_tools_commit": e["GITHUB_SHA"],
+              "run": "%s/%s/actions/runs/%s" % (
+                  e["GITHUB_SERVER_URL"], e["GITHUB_REPOSITORY"],
+                  e["GITHUB_RUN_ID"]),
+              "completed": datetime.datetime.now(datetime.timezone.utc)
+                  .strftime("%Y-%m-%dT%H:%M:%SZ"),
+          }, open("ublk-test.json", "w"), indent=2)
+          EOF
+          cat ublk-test.json
+
+      - name: Upload the ublk tests' record
+        uses: actions/upload-artifact@v7
+        with:
+          name: golden-kernel-ublk-record
+          path: ublk-test.json
+          retention-days: 14
+
       - name: Show the guest's kernel messages on failure
         if: failure() && steps.fleet.outputs.stack-dir != ''
         run: |
@@ -525,6 +569,26 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: golden-kernel-vm-test
+
+      - name: Download the ublk tests' record
+        uses: actions/download-artifact@v8
+        with:
+          name: golden-kernel-ublk-record
+
+      # One record for the kernel: the P2P reads, with the ublk selftests
+      # under "ublk".
+      - name: Add the ublk tests to the record
+        run: |
+          python3 - <<'EOF'
+          import json
+          record = json.load(open("vm-test.json"))
+          ublk = json.load(open("ublk-test.json"))
+          if ublk["kernel_release"] != record["kernel_release"]:
+              raise SystemExit("the two tests ran on different kernels")
+          record["ublk"] = ublk
+          json.dump(record, open("vm-test.json", "w"), indent=2)
+          EOF
+          cat vm-test.json
 
       - name: Check nothing by this name is published
         id: name
@@ -581,6 +645,8 @@ jobs:
             echo "- sha256 of \`$NAME.tar\`: \`$(cut -d' ' -f1 "out/$NAME.tar.sha256")\`"
             echo "- Passed the VM test: $(python3 -c \
               'import json; print(json.load(open("vm-test.json"))["run"])')"
+            echo "- Passed the ublk selftests: $(python3 -c \
+              'import json; print(json.load(open("vm-test.json"))["ublk"]["run"])')"
           } > notes.md
           gh release create "$NAME" --target "$GITHUB_SHA" --title "$NAME" \
             --notes-file notes.md \
