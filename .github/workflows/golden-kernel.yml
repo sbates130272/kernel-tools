@@ -288,7 +288,7 @@ jobs:
 
       - name: Boot the guest
         id: fleet
-        uses: sbates130272/qemu-tool-action@v2.4.0
+        uses: sbates130272/qemu-tool-action@v2.5.0
         with:
           qemu-tool-version: ${{ env.QEMU_TOOL_VERSION }}
           vm-count: 1
@@ -378,7 +378,7 @@ jobs:
       - name: Tear the fleet down
         id: down
         if: always() && steps.fleet.outputs.stack-dir != ''
-        uses: sbates130272/qemu-tool-action@v2.4.0
+        uses: sbates130272/qemu-tool-action@v2.5.0
         with:
           operation: down
 
@@ -446,7 +446,7 @@ jobs:
 
       - name: Boot the guest on the kernel and run the selftests
         id: fleet
-        uses: sbates130272/qemu-tool-action@v2.4.0
+        uses: sbates130272/qemu-tool-action@v2.5.0
         with:
           qemu-tool-version: ${{ env.QEMU_TOOL_VERSION }}
           vm-count: 1
@@ -528,7 +528,7 @@ jobs:
       - name: Tear the fleet down
         id: down
         if: always() && steps.fleet.outputs.stack-dir != ''
-        uses: sbates130272/qemu-tool-action@v2.4.0
+        uses: sbates130272/qemu-tool-action@v2.5.0
         with:
           operation: down
 
